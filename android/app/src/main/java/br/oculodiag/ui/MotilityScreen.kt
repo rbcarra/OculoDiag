@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -281,10 +282,10 @@ fun MotilityScreen(app: OculoApp) {
 private fun CaptureView(app: OculoApp) {
     val ctl = app.mot
     val pos = POSITIONS[ctl.cur]
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.card).padding(10.dp),
+    PreviewColumn(EYES.size) { ph ->
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.card).padding(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            GazeDiagram(pos, Modifier.size(92.dp))
+            GazeDiagram(pos, Modifier.size(72.dp))
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Label("POSIÇÃO ${ctl.cur + 1} DE ${POSITIONS.size}" +
                     if (pos.key in ctl.caps) "  ·  já registrada — Registrar substitui" else "", C.muted, 11.sp)
@@ -296,7 +297,7 @@ private fun CaptureView(app: OculoApp) {
                 height = 56.dp, fontSize = 17.sp, radius = 14.dp, modifier = Modifier.width(170.dp))
         }
         val flash = System.currentTimeMillis() < ctl.flashUntil
-        Row(Modifier.fillMaxWidth().weight(1f).padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp).height(ph), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             for (eye in EYES) {
                 val (fr, info, _) = ctl.camView(eye)
                 PreviewCard(eye, EYE_NAMES.getValue(eye), if (fr != null) info else "",

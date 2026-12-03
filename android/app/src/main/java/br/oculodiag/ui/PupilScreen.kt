@@ -210,7 +210,7 @@ fun PupilScreen(app: OculoApp) {
     @Suppress("UNUSED_VARIABLE") val t = app.tick
     val ex = ctl.exam
     val running = ctl.running
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+    PreviewColumn(EYES.size) { ph ->
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.card).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -234,13 +234,13 @@ fun PupilScreen(app: OculoApp) {
             HSpace(6.dp)
             RBtn("Zerar", { ctl.reset() }, kind = "ghost", enabled = ex != null && !running && !ctl.saving, height = 44.dp)
         }
-        Row(Modifier.fillMaxWidth().weight(1f).padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (eye in EYES) {
-                Column(Modifier.weight(1f).fillMaxHeight()) {
+                Column(Modifier.weight(1f)) {
                     val (fr, info, _) = ctl.camView(eye)
                     val lt = ctl.monitor(eye)?.latest
                     val rd = if (fr != null && lt != null && fr.t - lt.first.t < 0.5) lt.second else null
-                    PreviewCard(eye, EYE_NAMES.getValue(eye), info, Modifier.weight(1f).fillMaxWidth()) { v ->
+                    PreviewCard(eye, EYE_NAMES.getValue(eye), info, Modifier.height(ph).fillMaxWidth()) { v ->
                         v.provider = {
                             val (f, _, msg) = ctl.camView(eye)
                             val l = ctl.monitor(eye)?.latest

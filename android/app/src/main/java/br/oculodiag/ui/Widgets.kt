@@ -5,7 +5,19 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.max
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -129,9 +141,9 @@ fun PreviewCard(
             .clip(RoundedCornerShape(12.dp))
             .background(C.card)
             .border(2.dp, highlight ?: C.card, RoundedCornerShape(12.dp))
-            .padding(8.dp)
+            .padding(horizontal = 4.dp, vertical = 3.dp)
     ) {
-        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Label(title, C.text, 15.sp, bold = true)
             Label(sub, C.muted, 11.sp, modifier = Modifier.padding(start = 6.dp).weight(1f), maxLines = 1)
             Label(info, C.muted, 11.sp, mono = true, maxLines = 1)
@@ -147,3 +159,40 @@ fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
 
 @Composable
 fun HSpace(w: Dp) = Box(Modifier.width(w))
+
+/** As imagens das câmeras, juntas, ocupam no mínimo esta fração da largura da tela. */
+const val MIN_VIEW_FRACTION = 0.5f
+private const val CARD_CHROME_DP = 28     // título + bordas do PreviewCard
+
+/** Altura mínima de um PreviewCard para que `nCams` imagens 4:3 lado a lado
+ *  somem MIN_VIEW_FRACTION da largura da tela. */
+@Composable
+fun minPreviewHeight(nCams: Int): Dp {
+    val sw = LocalConfiguration.current.screenWidthDp
+    return (sw * MIN_VIEW_FRACTION / nCams * 0.75f + CARD_CHROME_DP).dp
+}
+
+/**
+ * Coluna de tela com imagens de câmera: as imagens ficam com todo o espaço
+ * que sobra dos controles, mas nunca abaixo de minPreviewHeight(nCams).
+ * Se aí os controles não couberem, a tela rola (no celular deitado).
+ * `content` recebe a altura a usar nos PreviewCards.
+ */
+@Composable
+fun PreviewColumn(nCams: Int, modifier: Modifier = Modifier, content: @Composable ColumnScope.(previewH: Dp) -> Unit) {
+    val minH = minPreviewHeight(nCams)
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        var others by remember { mutableStateOf(0.dp) }     // altura de tudo que não é imagem
+        val h = max(minH, maxHeight - others)
+        // onSizeChanged ANTES do padding: mede o conteúdo inteiro, com as margens
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .onSizeChanged { sz ->
+                val o = with(density) { sz.height.toDp() } - h
+                if (kotlin.math.abs((o - others).value) > 1f) others = o
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp)) {
+            content(h)
+        }
+    }
+}

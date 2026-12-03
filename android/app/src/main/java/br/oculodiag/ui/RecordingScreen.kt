@@ -211,8 +211,8 @@ fun RecordingScreen(app: OculoApp) {
     val busySave = st in listOf("saving", "stopping")
     val extraShown = rig.cams.getValue(EXTRA).index != null
     val roles = if (extraShown) ROLES else EYES
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    PreviewColumn(roles.size) { ph ->
+        Row(Modifier.fillMaxWidth().height(ph), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (eye in roles) {
                 val (fr, info0, _) = ctl.camView(eye)
                 val m = ctl.monitor(eye)

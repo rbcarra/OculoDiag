@@ -65,6 +65,8 @@ class OculoApp(val ctx: Context) {
         private set
     var confirm by mutableStateOf<Confirm?>(null)
     var statusLine by mutableStateOf("")
+    /** Resolução atual das câmeras (quadrado na barra superior); "…" enquanto configura. */
+    var resolution by mutableStateOf("—")
         private set
     private var started = false
 
@@ -141,6 +143,7 @@ class OculoApp(val ctx: Context) {
             }
             val mode = rig.modeKey?.let { MODES[it]?.rotulo } ?: "—"
             val busy = if (rig.busy) "   ·   configurando câmeras…" else ""
+            resolution = if (rig.busy) "…" else rig.modeKey?.let { MODES[it] }?.let { "${it.w}×${it.h}" } ?: "—"
             statusLine = parts.joinToString("   ·   ") + "   ·   $mode$busy" + if (cfg.simular) "   ·   SIMULAÇÃO" else ""
         }
     }

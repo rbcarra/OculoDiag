@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -146,35 +149,41 @@ fun CamerasScreen(app: OculoApp) {
     val ctl = app.cam
     @Suppress("UNUSED_VARIABLE") val t = app.tick
     val rig = app.rig
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(C.card)
-                .clickable { ctl.showHelp = !ctl.showHelp }.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Label("Identifique e oriente cada câmera", C.text, 14.sp, bold = true, modifier = Modifier.weight(1f))
-            Label(if (ctl.showHelp) "ocultar ▴" else "como fazer ▾", C.accent, 12.sp)
-        }
-        if (ctl.showHelp) {
-            Column(Modifier.fillMaxWidth().background(C.card).padding(horizontal = 12.dp, vertical = 4.dp)) {
-                for ((n, s) in STEPS) Row(Modifier.padding(vertical = 2.dp)) {
-                    Label(n, C.accent, 12.sp, bold = true, modifier = Modifier.width(18.dp))
-                    Label(s, C.muted, 12.sp)
+    if (ctl.showHelp) {
+        AlertDialog(
+            onDismissRequest = { ctl.showHelp = false },
+            title = { Text("Identifique e oriente cada câmera") },
+            text = {
+                Column {
+                    for ((n, st) in STEPS) Row(Modifier.padding(vertical = 3.dp)) {
+                        Label(n, C.accent, 13.sp, bold = true, modifier = Modifier.width(20.dp))
+                        Label(st, C.text, 13.sp)
+                    }
                 }
-            }
-        }
-        Row(Modifier.fillMaxWidth().weight(1f).padding(top = 8.dp)) {
-            CamColumn(app, "OD", Modifier.weight(1f))
-            Column(Modifier.fillMaxHeight().padding(horizontal = 8.dp), verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally) {
+            },
+            confirmButton = { TextButton({ ctl.showHelp = false }) { Text("Entendi") } },
+        )
+    }
+    PreviewColumn(EYES.size) { ph ->
+        Row(Modifier.fillMaxWidth()) {
+            CamColumn(app, "OD", Modifier.weight(1f), ph)
+            Column(Modifier.height(ph).padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                // tutorial: "?" na lateral, abre os passos numa janela
+                Box(
+                    Modifier.size(40.dp).clip(CircleShape).background(C.card2).clickable { ctl.showHelp = true },
+                    contentAlignment = Alignment.Center,
+                ) { Text("?", color = C.accent, fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+                Box(Modifier.weight(1f))
                 Box(
                     Modifier.size(52.dp).clip(CircleShape).background(if (rig.busy) C.disBg else C.accent)
                         .clickable(enabled = !rig.busy) { ctl.swap() },
                     contentAlignment = Alignment.Center,
                 ) { Text("⇄", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold) }
                 Label("Trocar\nOD ↔ OE", C.muted, 11.sp, modifier = Modifier.padding(top = 4.dp))
+                Box(Modifier.weight(1f))
+                Box(Modifier.size(40.dp))       // equilibra o "?" para o ⇄ ficar no meio
             }
-            CamColumn(app, "OE", Modifier.weight(1f))
+            CamColumn(app, "OE", Modifier.weight(1f), ph)
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RBtn("Procurar / reconectar câmeras", { ctl.reconnect() }, enabled = !rig.busy)
@@ -187,7 +196,7 @@ fun CamerasScreen(app: OculoApp) {
 }
 
 @Composable
-private fun CamColumn(app: OculoApp, eye: String, modifier: Modifier) {
+private fun CamColumn(app: OculoApp, eye: String, modifier: Modifier, previewH: androidx.compose.ui.unit.Dp) {
     val ctl = app.cam
     val rig = app.rig
     val cam = rig.cams.getValue(eye)
@@ -200,7 +209,7 @@ private fun CamColumn(app: OculoApp, eye: String, modifier: Modifier) {
     else if (fr != null && cam.roi != null) extra += " · ✂"
     Column(modifier) {
         PreviewCard(ROLE_TITLES.getValue(eye), EYE_NAMES.getValue(eye), if (fr != null) info + extra else info,
-            Modifier.weight(1f).fillMaxWidth()) { v ->
+            Modifier.height(previewH).fillMaxWidth()) { v ->
             v.provider = {
                 val (f, _, m) = ctl.camView(eye)
                 Shown(f, m, full = ctl.editing == eye)

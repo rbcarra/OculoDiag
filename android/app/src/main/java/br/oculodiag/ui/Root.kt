@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -37,10 +39,19 @@ fun Root(app: OculoApp) {
             Row(Modifier.fillMaxWidth().background(C.panel).padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Label("OculoDiag", C.text, 19.sp, bold = true)
-                Label("motilidade ocular · IR", C.muted, 11.sp, modifier = Modifier.padding(start = 8.dp, end = 6.dp))
+                // subtítulo só em tela larga: no celular o espaço vai para as abas e a resolução
+                if (LocalConfiguration.current.screenWidthDp >= 900)
+                    Label("motilidade ocular · IR", C.muted, 11.sp, modifier = Modifier.padding(start = 8.dp, end = 6.dp))
                 HSpace(14.dp)
                 Segmented(listOf("cam" to "1 Câmeras", "mot" to "2 Motilidade", "rec" to "3 Gravação", "pup" to "4 Pupila"),
                     app.current, { app.show(it) }, height = 34.dp)
+                HSpace(8.dp)
+                // resolução das câmeras, em destaque (substitui a barra de status inferior)
+                Box(Modifier.height(34.dp).clip(RoundedCornerShape(8.dp)).background(C.card2)
+                    .border(2.dp, C.accent, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center) {
+                    Label(app.resolution, C.text, 13.sp, bold = true, mono = true)
+                }
                 Box(Modifier.weight(1f))
                 Label("Paciente", C.muted, 12.sp, modifier = Modifier.padding(end = 6.dp))
                 BasicTextField(
@@ -68,15 +79,10 @@ fun Root(app: OculoApp) {
                         modifier = Modifier.align(Alignment.Center))
                 }
             }
-            // barra de status
-            Row(Modifier.fillMaxWidth().background(C.panel).padding(horizontal = 14.dp, vertical = 3.dp)) {
-                Label(app.statusLine, C.muted, 11.sp, mono = true, maxLines = 1, modifier = Modifier.weight(1f))
-                Label("volume = ação principal", C.faint, 11.sp)
-            }
         }
         app.toast?.let { t ->
             val col = when (t.kind) { "ok" -> C.ok; "warn" -> C.warn; "erro" -> C.rec; else -> C.text }
-            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 36.dp, start = 40.dp, end = 40.dp)
+            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp, start = 40.dp, end = 40.dp)
                 .clip(RoundedCornerShape(10.dp)).background(C.card3).padding(horizontal = 18.dp, vertical = 10.dp)) {
                 Text(t.text, color = col, fontSize = 14.sp)
             }
