@@ -65,6 +65,35 @@ fun newWriter(path: File, fps: Double, w: Int, h: Int): VideoWriter =
     VideoWriter(path.absolutePath, Videoio.CAP_OPENCV_MJPEG, VideoWriter.fourcc('M', 'J', 'P', 'G'),
         fps, Size(w.toDouble(), h.toDouble()), true)
 
+// ── câmera lenta ─────────────────────────────────────────────────────
+const val SLOW_FACTOR = 3          // câmera lenta: toca a 1/3 da velocidade real
+const val SLOW_MIN_FPS = 30.0      // ... só quando a gravação passou de 30 fps
+
+// Fonte Hershey do OpenCV: só ASCII (sem acentos)
+fun slowCaption(recFps: Double) =
+    "CAMERA LENTA - 1/$SLOW_FACTOR da velocidade real (gravado a ${recFps.roundToInt()} fps)"
+
+/** Nova imagem = `frame` + uma faixa ABAIXO com o texto (não cobre o olho). */
+fun addCaptionBand(frame: Mat, text: String, s: Double): Mat {
+    var bh = max(26, (32 * s).roundToInt())
+    bh += bh % 2
+    val band = Mat(bh, frame.cols(), CvType.CV_8UC3, Scalar(0.0, 0.0, 0.0))
+    Imgproc.rectangle(band, Point(0.0, 0.0), Point(frame.cols().toDouble(), 1.0), Scalar(0.0, 165.0, 255.0), -1)
+    var scale = max(0.42, 0.6 * s)
+    val base = IntArray(1)
+    var sz = Imgproc.getTextSize(text, Imgproc.FONT_HERSHEY_SIMPLEX, scale, 1, base)
+    if (sz.width > frame.cols() - 12) {          // vídeo estreito: encolhe o texto
+        scale *= (frame.cols() - 12) / sz.width
+        sz = Imgproc.getTextSize(text, Imgproc.FONT_HERSHEY_SIMPLEX, scale, 1, base)
+    }
+    Imgproc.putText(band, text, Point(6.0, ((bh + sz.height) / 2 + 1).toDouble()), Imgproc.FONT_HERSHEY_SIMPLEX,
+        scale, Scalar(0.0, 200.0, 255.0), 1, Imgproc.LINE_AA)
+    val out = Mat()
+    Core.vconcat(listOf(frame, band), out)
+    band.release()
+    return out
+}
+
 class Row(val ncam: Int, val t: Double, val tDrv: Double, val seg: Int)
 
 /** Codifica os quadros de um olho numa thread própria, para a captura nunca
@@ -141,12 +170,15 @@ class Stream(val label: String, val path: File, val ts: List<Double>, val pupil:
  *  referência de tempo: cada quadro dele é pareado com o quadro mais próximo
  *  no tempo de cada um dos outros (as câmeras não são sincronizadas por
  *  hardware; a extra, mais lenta, repete quadros). Altura = a do 1º stream. */
-fun buildSideBySide(streams: List<Stream>, out: File, fps: Double, t0: Double, progress: ((Double) -> Unit)? = null): Int {
+/** `outputs`: (arquivo, legenda ou null). Os mesmos quadros vão para todas as
+ *  saídas; a legenda vai numa faixa abaixo da imagem (versão em câmera lenta). */
+fun buildSideBySide(streams: List<Stream>, outputs: List<Pair<File, String?>>, fps: Double, t0: Double,
+                    progress: ((Double) -> Unit)? = null): Int {
     val caps = streams.map { openAvi(it.path) }
     val cur = arrayOfNulls<Mat>(streams.size)
     val idx = IntArray(streams.size)
     var n = 0
-    var writer: VideoWriter? = null
+    var writers: List<VideoWriter>? = null
     try {
         for (k in 1 until streams.size) {
             val m = Mat()
@@ -208,14 +240,17 @@ fun buildSideBySide(streams: List<Stream>, out: File, fps: Double, t0: Double, p
             }
             Imgproc.putText(frame, fmt("%8.3f s", t - t0), Point(frame.cols() - (125 * s).toInt().toDouble(), H - 8.0),
                 Imgproc.FONT_HERSHEY_SIMPLEX, 0.5 * s, Scalar(220.0, 220.0, 220.0), 1, Imgproc.LINE_AA)
-            if (writer == null) writer = newWriter(out, fps, frame.cols(), frame.rows())
-            writer.write(frame)
+            val outs = outputs.map { (_, cap) -> if (cap == null) frame else addCaptionBand(frame, cap, s) }
+            val ws = writers ?: outputs.zip(outs).map { (o, m) -> newWriter(o.first, fps, m.cols(), m.rows()) }
+            writers = ws
+            for ((wr, m) in ws.zip(outs)) wr.write(m)
+            outs.forEach { if (it !== frame) it.release() }
             frame.release()
             n += 1
             if (progress != null && i % 25 == 0) progress(i.toDouble() / total)
         }
     } finally {
-        writer?.release()
+        writers?.forEach { it.release() }
         caps.forEach { it.release() }
         cur.forEach { it?.release() }
     }
@@ -225,6 +260,8 @@ fun buildSideBySide(streams: List<Stream>, out: File, fps: Double, t0: Double, p
 val VIDEO_FILES = mapOf("OD" to "OD.avi", "OE" to "OE.avi", EXTRA to "extra.avi")
 const val PAIR_FILE = "OD_OE_lado_a_lado.avi"
 const val TRIPLE_FILE = "OD_OE_extra_lado_a_lado.avi"
+val SLOW_FILES = mapOf(PAIR_FILE to "OD_OE_lado_a_lado_camera_lenta.avi",
+    TRIPLE_FILE to "OD_OE_extra_lado_a_lado_camera_lenta.avi")
 
 /**
  * Um registro: pode ser pausado e continuado várias vezes (cada trecho é um
@@ -237,6 +274,12 @@ const val TRIPLE_FILE = "OD_OE_extra_lado_a_lado.avi"
  *
  * `pupil`: ao salvar, mede a pupila em cada quadro de cada olho (pupila.csv)
  * e desenha a medida nos vídeos lado a lado.
+ *
+ * Câmera lenta: gravando a mais de 30 fps, cada vídeo lado a lado ganha uma
+ * cópia que toca a 1/3 da velocidade, com a indicação numa faixa abaixo.
+ *
+ * Os vídeos são capturados em AVI (MJPEG) e convertidos para MP4 (H.264) ao
+ * salvar; se a conversão falhar, o AVI fica.
  *
  * `export`: chamado com a pasta pronta (copia para Documentos).
  */
@@ -254,6 +297,9 @@ class Recorder(
     var summary = JSONObject()
     val roles: List<String> = EYES + (if (rig.cams.getValue(EXTRA).ok) listOf(EXTRA) else emptyList())
     var reported = false
+    /** nome interno (.avi) -> nome final do arquivo, depois de salvo */
+    var finalNames: Map<String, String> = emptyMap()
+        private set
 
     private lateinit var startedAt: Date
     lateinit var tmp: File
@@ -454,23 +500,53 @@ class Recorder(
                 if (EXTRA in writers && writers.getValue(EXTRA).rows.isNotEmpty())
                     jobs += TRIPLE_FILE to listOf(stream("OD"), stream("OE"), stream(EXTRA))
             }
+            // FPS real do lado a lado = o do OD (1º stream, referência de tempo)
+            val sbsFps = if (both) writers.getValue("OD").rows.size / act else 0.0
+            val slow = sbsFps > SLOW_MIN_FPS + 0.5     // folga: 30 fps medidos dão 30,2 às vezes
+            val p1 = 0.60
             val made = ArrayList<String>()
+            val playFps = LinkedHashMap<String, Double>()
+            for ((e, w) in writers) if (w.rows.isNotEmpty()) playFps[VIDEO_FILES.getValue(e)] = eff.getValue(e)
             for ((j, job) in jobs.withIndex()) {
                 val (name, streams) = job
-                val a = p0 + (0.90 - p0) * j / jobs.size
-                val b = p0 + (0.90 - p0) * (j + 1) / jobs.size
-                val n = buildSideBySide(streams, File(tmp, name), eff.getValue("OD"), t0) { p -> progress = a + (b - a) * p }
+                val a = p0 + (p1 - p0) * j / jobs.size
+                val b = p0 + (p1 - p0) * (j + 1) / jobs.size
+                val outs = ArrayList<Pair<File, String?>>()
+                outs += File(tmp, name) to null
+                if (slow) outs += File(tmp, SLOW_FILES.getValue(name)) to slowCaption(sbsFps)
+                val n = buildSideBySide(streams, outs, eff.getValue("OD"), t0) { p -> progress = a + (b - a) * p }
                 if (n > 0) {
-                    patchAviFps(File(tmp, name), n / act)
+                    playFps[name] = n / act
                     made += name
+                    if (slow) {
+                        playFps[SLOW_FILES.getValue(name)] = n / act / SLOW_FACTOR
+                        made += SLOW_FILES.getValue(name)
+                    }
                 }
             }
+            for ((name, f) in playFps) patchAviFps(File(tmp, name), f)
+            progress = p1
+
+            // MP4: converte cada AVI; se falhar, o AVI fica
+            val finalName = HashMap<String, String>()
+            playFps.keys.forEach { finalName[it] = it }
+            val mp4Fail = ArrayList<String>()
+            for ((j, name) in playFps.keys.withIndex()) {
+                val a = p1 + (0.90 - p1) * j / playFps.size
+                val b = p1 + (0.90 - p1) * (j + 1) / playFps.size
+                val dst = File(tmp, name.substringBeforeLast('.') + ".mp4")
+                if (aviToMp4(File(tmp, name), dst, playFps.getValue(name)) { p -> progress = a + (b - a) * p }) {
+                    File(tmp, name).delete()
+                    finalName[name] = dst.name
+                } else mp4Fail += name
+            }
+            finalNames = finalName
             progress = 0.90
 
             fun info(e: String): JSONObject {
                 val w = writers.getValue(e)
                 return JSONObject().apply {
-                    put("arquivo", if (w.rows.isNotEmpty()) VIDEO_FILES.getValue(e) else JSONObject.NULL)
+                    put("arquivo", if (w.rows.isNotEmpty()) finalName.getValue(VIDEO_FILES.getValue(e)) else JSONObject.NULL)
                     put("quadros", w.rows.size)
                     put("fps_efetivo", round2(eff.getValue(e)))
                     put("fps_camera_no_inicio", round2(camFps.getValue(e)))
@@ -490,8 +566,22 @@ class Recorder(
                 put("segmentos", segment)
                 put("fps_alvo", target)
                 put("modo", MODES.getValue(modeKey).rotulo)
-                put("video_lado_a_lado", if (PAIR_FILE in made) PAIR_FILE else JSONObject.NULL)
-                put("video_lado_a_lado_com_extra", if (TRIPLE_FILE in made) TRIPLE_FILE else JSONObject.NULL)
+                put("formato_video", "mp4")
+                put("codec_mp4", if (mp4Fail.size < playFps.size) "H.264 (MediaCodec)" else JSONObject.NULL)
+                put("video_lado_a_lado", if (PAIR_FILE in made) finalName.getValue(PAIR_FILE) else JSONObject.NULL)
+                put("video_lado_a_lado_com_extra", if (TRIPLE_FILE in made) finalName.getValue(TRIPLE_FILE) else JSONObject.NULL)
+                val slowMade = listOf(PAIR_FILE, TRIPLE_FILE).map { SLOW_FILES.getValue(it) }.filter { it in made }
+                put("camera_lenta", if (slowMade.isEmpty()) JSONObject.NULL else JSONObject().apply {
+                    put("fator", "1/$SLOW_FACTOR")
+                    put("videos", org.json.JSONArray(slowMade.map { finalName.getValue(it) }))
+                    put("fps_gravado", round2(sbsFps))
+                    put("fps_reproducao", round2(sbsFps / SLOW_FACTOR))
+                    put("observacao", "Mesmos quadros do vídeo lado a lado, tocando a 1/$SLOW_FACTOR da velocidade " +
+                        "real (feito quando a gravação passa de ${SLOW_MIN_FPS.toInt()} fps). O tempo no canto " +
+                        "continua em segundos reais.")
+                })
+                if (mp4Fail.isNotEmpty())
+                    put("aviso_mp4", "Não foi possível converter para MP4; ficaram em AVI: " + mp4Fail.joinToString(", "))
                 put("olhos", JSONObject().apply { EYES.forEach { put(it, info(it)) } })
                 put("camera_extra", if (EXTRA in writers) info(EXTRA) else JSONObject.NULL)
                 put("observacao", "Vídeos na vista do examinador (OD à esquerda). Pausas não aparecem nos " +

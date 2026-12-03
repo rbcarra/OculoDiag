@@ -33,6 +33,9 @@ import br.oculodiag.PupilMonitor
 import br.oculodiag.ROLES
 import br.oculodiag.ROLE_TITLES
 import br.oculodiag.Recorder
+import br.oculodiag.SLOW_FACTOR
+import br.oculodiag.SLOW_FILES
+import br.oculodiag.VIDEO_FILES
 import br.oculodiag.Storage
 import br.oculodiag.f1
 import br.oculodiag.fmt
@@ -181,7 +184,9 @@ class RecordingCtl(app: OculoApp) : ScreenCtl(app) {
             val s = r.summary.getJSONObject("olhos")
             val x = r.summary.optJSONObject("camera_extra")
             val extra = if (x != null) " · extra ${x.getInt("quadros")} a ${f1(x.getDouble("fps_efetivo"))} fps" else ""
-            val pup = if (r.pupil) " · pupila medida" else ""
+            var pup = if (r.pupil) " · pupila medida" else ""
+            if (!r.summary.isNull("camera_lenta")) pup += " · câmera lenta 1/$SLOW_FACTOR"
+            if (r.summary.has("aviso_mp4")) pup += " · alguns vídeos ficaram em AVI"
             val od = s.getJSONObject("OD"); val oe = s.getJSONObject("OE")
             val where = r.exportedTo ?: "pasta do app: ${r.savedPath?.absolutePath}"
             savedText = "✓ Salvo em $where   ·   OD ${od.getInt("quadros")} quadros a ${f1(od.getDouble("fps_efetivo"))} fps" +
@@ -313,8 +318,18 @@ fun RecordingScreen(app: OculoApp) {
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Label(ctl.savedText, C.ok, 11.sp, modifier = Modifier.weight(1f), maxLines = 2)
                     val ex = ctl.exported
-                    val uri = ex?.uris?.get(PAIR_FILE) ?: ex?.uris?.get("OD.avi")
-                    if (uri != null) RBtn("Abrir vídeo", { Storage.open(app.ctx, uri, "video/x-msvideo") }, height = 30.dp, fontSize = 12.sp)
+                    val names = ctl.rec?.finalNames.orEmpty()
+                    val main = listOf(PAIR_FILE, VIDEO_FILES.getValue("OD"), VIDEO_FILES.getValue("OE"))
+                        .mapNotNull { names[it] }.firstOrNull { ex?.uris?.containsKey(it) == true }
+                    val slow = names[SLOW_FILES.getValue(PAIR_FILE)]?.takeIf { ex?.uris?.containsKey(it) == true }
+                    fun mime(n: String) = if (n.endsWith(".mp4")) "video/mp4" else "video/x-msvideo"
+                    if (main != null) RBtn("Abrir vídeo", { Storage.open(app.ctx, ex!!.uris.getValue(main), mime(main)) },
+                        height = 30.dp, fontSize = 12.sp)
+                    if (slow != null) {
+                        HSpace(6.dp)
+                        RBtn("Câmera lenta", { Storage.open(app.ctx, ex!!.uris.getValue(slow), mime(slow)) },
+                            height = 30.dp, fontSize = 12.sp)
+                    }
                 }
             }
         }

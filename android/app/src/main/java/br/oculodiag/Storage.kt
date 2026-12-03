@@ -28,6 +28,7 @@ object Storage {
         "json" -> "application/json"
         "csv" -> "text/csv"
         "avi" -> "video/x-msvideo"
+        "mp4" -> "video/mp4"
         else -> "application/octet-stream"
     }
 

@@ -62,7 +62,7 @@ try:
 except ImportError:  # permite usar/testar o núcleo sem interface
     tk = None
 
-VERSION = "1.2"
+VERSION = "1.3"
 CONFIG_PATH = Path.home() / ".oculodiag.json"
 
 EYES = ("OD", "OE")
@@ -123,7 +123,7 @@ def default_config(sim: bool = False) -> dict:
         "cameras": {e: {"id": None, "index": None, "rotation": 0 if e == EXTRA else rot, "flip": False,
                         "roi": None} for e in ROLES},
         "saida": str(Path.home() / "OculoDiag"),
-        "gravacao": {"modo": "rapido", "fps": 123, "pupila": False},
+        "gravacao": {"modo": "rapido", "fps": 123, "pupila": False, "formato": "mp4"},
     }
 
 
@@ -144,6 +144,8 @@ def load_config(path: Path, sim: bool = False) -> dict:
     cfg["cameras"][EXTRA]["roi"] = None
     if cfg["gravacao"].get("modo") not in MODES:
         cfg["gravacao"]["modo"] = "rapido"
+    if cfg["gravacao"].get("formato") not in VIDEO_FORMATS:
+        cfg["gravacao"]["formato"] = "mp4"
     return cfg
 
 
@@ -1120,6 +1122,95 @@ def new_writer(path: Path, fps: float, size: tuple) -> cv2.VideoWriter:
                            float(fps), size, True)
 
 
+# ── câmera lenta e MP4 ─────────────────────────────────────────────────
+VIDEO_FORMATS = ("mp4", "avi")
+SLOW_FACTOR = 3          # câmera lenta: toca a 1/3 da velocidade real
+SLOW_MIN_FPS = 30.0      # ... só quando a gravação passou de 30 fps
+
+
+def slow_caption(rec_fps: float) -> str:
+    # Fonte Hershey do OpenCV: só ASCII (sem acentos)
+    return f"CAMERA LENTA - 1/{SLOW_FACTOR} da velocidade real (gravado a {rec_fps:.0f} fps)"
+
+
+def add_caption_band(frame: np.ndarray, text: str, s: float) -> np.ndarray:
+    """Acrescenta uma faixa ABAIXO da imagem com o texto (não cobre o olho)."""
+    bh = max(26, int(round(32 * s)))
+    bh += bh % 2
+    band = np.full((bh, frame.shape[1], 3), 0, np.uint8)
+    band[:2] = (0, 165, 255)
+    scale = max(0.42, 0.6 * s)
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    if tw > frame.shape[1] - 12:                 # vídeo estreito: encolhe o texto
+        scale *= (frame.shape[1] - 12) / tw
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    cv2.putText(band, text, (6, (bh + th) // 2 + 1), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 200, 255), 1,
+                cv2.LINE_AA)
+    return np.vstack([frame, band])
+
+
+def _mp4_codecs() -> list:
+    """(nome, backend, fourcc) em ordem de preferência. H.264 toca em
+    qualquer lugar (Windows, celular, WhatsApp, navegador); no Windows vem do
+    Media Foundation do próprio sistema. MPEG-4 parte 2 é o último recurso."""
+    c = []
+    if sys.platform == "win32":
+        c.append(("H.264 (Media Foundation)", cv2.CAP_MSMF, "H264"))
+    c += [("H.264", cv2.CAP_FFMPEG, "avc1"), ("MPEG-4", cv2.CAP_FFMPEG, "mp4v")]
+    return c
+
+
+def _check_video(path: Path, frames: int, fps: float) -> bool:
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            return False
+        n, f = cap.get(cv2.CAP_PROP_FRAME_COUNT), cap.get(cv2.CAP_PROP_FPS)
+        return n >= 0.95 * frames and (f <= 0 or abs(f - fps) <= 0.03 * fps)
+    finally:
+        cap.release()
+
+
+def avi_to_mp4(src: Path, dst: Path, fps: float, progress=None) -> str | None:
+    """Converte o AVI (MJPEG) em MP4 tocando a `fps`. Tenta os codecs de
+    _mp4_codecs e confere o arquivo gerado (quadros e FPS) antes de aceitar.
+    Devolve o nome do codec usado, ou None se nenhum funcionou."""
+    for name, api, cc in _mp4_codecs():
+        dst.unlink(missing_ok=True)
+        cap = _open_avi(src)
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        ok, img = cap.read()
+        if not ok:
+            cap.release()
+            return None
+        h, w = img.shape[:2]
+        W, H = w + w % 2, h + h % 2           # H.264 exige dimensões pares
+        try:
+            wr = cv2.VideoWriter(str(dst), api, cv2.VideoWriter_fourcc(*cc), float(fps), (W, H), True)
+        except cv2.error:
+            wr = None
+        if wr is None or not wr.isOpened():
+            cap.release()
+            continue
+        n = 0
+        while ok:
+            if (W, H) != (w, h):
+                img = cv2.copyMakeBorder(img, 0, H - h, 0, W - w, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+            wr.write(img)
+            n += 1
+            if progress and n % 50 == 0:
+                progress(min(1.0, n / total))
+            ok, img = cap.read()
+        wr.release()
+        cap.release()
+        if _check_video(dst, n, fps):
+            return name
+    dst.unlink(missing_ok=True)
+    return None
+
+
 class EyeWriter:
     """Codifica os quadros de um olho numa thread própria, para a captura
     nunca esperar o disco."""
@@ -1176,21 +1267,24 @@ def _open_avi(path: Path):
     return cap
 
 
-def build_side_by_side(streams: list, out_path: Path, fps: float, t0: float, progress=None) -> int:
+def build_side_by_side(streams: list, outputs: list, fps: float, t0: float, progress=None) -> int:
     """Vídeo com os streams lado a lado (ex. OD | OE | extra). O 1º stream
     é a referência de tempo: cada quadro dele é pareado com o quadro mais
     próximo no tempo de cada um dos outros (as câmeras não são
     sincronizadas por hardware; a extra, mais lenta, repete quadros).
     Altura = a do 1º stream; os outros são reescalados.
 
-    streams: [{"label", "path", "ts": [t por quadro], "pupil": None | [leitura por quadro]}]"""
+    streams: [{"label", "path", "ts": [t por quadro], "pupil": None | [leitura por quadro]}]
+    outputs: [(caminho, legenda | None)] -- os mesmos quadros vão para todas
+    as saídas; a legenda, se houver, vai numa faixa abaixo da imagem (usado na
+    versão em câmera lenta)."""
     caps = [_open_avi(st["path"]) for st in streams]
     cur, idx = [None] * len(streams), [0] * len(streams)
     for k in range(1, len(streams)):
         ok, cur[k] = caps[k].read()
         if not ok:
             return 0
-    n, writer = 0, None
+    n, writers = 0, None
     ref = streams[0]["ts"]
     total = max(1, len(ref))
     for i, t in enumerate(ref):
@@ -1226,14 +1320,16 @@ def build_side_by_side(streams: list, out_path: Path, fps: float, t0: float, pro
                         (255, 255, 255), max(1, int(2 * s)), cv2.LINE_AA)
         cv2.putText(frame, f"{t - t0:8.3f} s", (frame.shape[1] - int(125 * s), H - 8),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5 * s, (220, 220, 220), 1, cv2.LINE_AA)
-        if writer is None:
-            writer = new_writer(out_path, fps, (frame.shape[1], frame.shape[0]))
-        writer.write(frame)
+        outs = [(frame if cap_ is None else add_caption_band(frame, cap_, s)) for _, cap_ in outputs]
+        if writers is None:
+            writers = [new_writer(p, fps, (o.shape[1], o.shape[0])) for (p, _), o in zip(outputs, outs)]
+        for wr, o in zip(writers, outs):
+            wr.write(o)
         n += 1
         if progress and i % 25 == 0:
             progress(i / total)
-    if writer is not None:
-        writer.release()
+    for wr in writers or []:
+        wr.release()
     for c in caps:
         c.release()
     return n
@@ -1242,6 +1338,8 @@ def build_side_by_side(streams: list, out_path: Path, fps: float, t0: float, pro
 VIDEO_FILES = {"OD": "OD.avi", "OE": "OE.avi", EXTRA: "extra.avi"}
 PAIR_FILE = "OD_OE_lado_a_lado.avi"
 TRIPLE_FILE = "OD_OE_extra_lado_a_lado.avi"
+SLOW_FILES = {PAIR_FILE: "OD_OE_lado_a_lado_camera_lenta.avi",
+              TRIPLE_FILE: "OD_OE_extra_lado_a_lado_camera_lenta.avi"}
 
 
 class Recorder:
@@ -1256,16 +1354,24 @@ class Recorder:
 
     `pupil=True`: ao salvar, mede a pupila em cada quadro de cada olho
     (pupila.csv) e desenha a medida nos vídeos lado a lado. Os vídeos de
-    cada olho ficam sem marcação."""
+    cada olho ficam sem marcação.
+
+    Câmera lenta: gravando a mais de 30 fps, cada vídeo lado a lado ganha
+    uma cópia que toca a 1/3 da velocidade, com a indicação numa faixa abaixo.
+
+    `video_format`: "avi" (MJPEG, sem perdas além do JPEG da câmera) ou "mp4"
+    (H.264, menor e toca em qualquer lugar). A captura é sempre em AVI; o MP4
+    é convertido ao salvar."""
 
     def __init__(self, rig: CameraRig, out_root: Path, patient: str, target_fps: float, mode_key: str,
-                 pupil: bool = False):
+                 pupil: bool = False, video_format: str = "mp4"):
         self.rig = rig
         self.out_root = Path(out_root).expanduser()
         self.patient = patient
         self.target = float(target_fps)
         self.mode_key = mode_key
         self.pupil = pupil
+        self.video_format = video_format if video_format in VIDEO_FORMATS else "mp4"
         self.state = "idle"     # idle rec paused saving saved discarded error
         self.progress = 0.0
         self.error = None
@@ -1443,19 +1549,52 @@ class Recorder:
                 jobs.append((PAIR_FILE, [stream("OD"), stream("OE")]))
                 if EXTRA in self.writers and self.writers[EXTRA].rows:
                     jobs.append((TRIPLE_FILE, [stream("OD"), stream("OE"), stream(EXTRA)]))
+            # FPS real do lado a lado = o do OD (1º stream, referência de tempo)
+            sbs_fps = len(self.writers["OD"].rows) / active if both else 0.0
+            slow = sbs_fps > SLOW_MIN_FPS + 0.5     # folga: 30 fps medidos dão 30,2 às vezes
+            to_mp4 = self.video_format == "mp4"
+            p1 = 0.70 if to_mp4 else 0.96
             made = []
+            play_fps = {VIDEO_FILES[e]: eff[e] for e in self.writers if self.writers[e].rows}
             for j, (name, streams) in enumerate(jobs):
-                a, b = p0 + (0.96 - p0) * j / len(jobs), p0 + (0.96 - p0) * (j + 1) / len(jobs)
-                n = build_side_by_side(streams, self.tmp / name, eff["OD"], self.t0,
+                a, b = p0 + (p1 - p0) * j / len(jobs), p0 + (p1 - p0) * (j + 1) / len(jobs)
+                outs = [(self.tmp / name, None)]
+                if slow:
+                    outs.append((self.tmp / SLOW_FILES[name], slow_caption(sbs_fps)))
+                n = build_side_by_side(streams, outs, eff["OD"], self.t0,
                                        progress=lambda p, a=a, b=b: setattr(self, "progress", a + (b - a) * p))
                 if n:
-                    patch_avi_fps(self.tmp / name, n / active)
+                    play_fps[name] = n / active
                     made.append(name)
-            self.progress = 0.96
+                    if slow:
+                        play_fps[SLOW_FILES[name]] = n / active / SLOW_FACTOR
+                        made.append(SLOW_FILES[name])
+            for name, f in play_fps.items():
+                patch_avi_fps(self.tmp / name, f)
+            self.progress = p1
+
+            # nome final de cada vídeo (muda a extensão se virou MP4)
+            final_name = {name: name for name in play_fps}
+            codec, mp4_fail = None, []
+            if to_mp4:
+                names = list(play_fps)
+                for j, name in enumerate(names):
+                    a, b = p1 + (0.97 - p1) * j / len(names), p1 + (0.97 - p1) * (j + 1) / len(names)
+                    dst = (self.tmp / name).with_suffix(".mp4")
+                    c = avi_to_mp4(self.tmp / name, dst, play_fps[name],
+                                   progress=lambda p, a=a, b=b: setattr(self, "progress", a + (b - a) * p))
+                    if c:
+                        codec = codec or c
+                        (self.tmp / name).unlink(missing_ok=True)
+                        final_name[name] = dst.name
+                    else:
+                        mp4_fail.append(name)
+            self.progress = 0.97
+            self.final_names = final_name
 
             def info(e):
                 return {
-                    "arquivo": VIDEO_FILES[e] if self.writers[e].rows else None,
+                    "arquivo": final_name.get(VIDEO_FILES[e]) if self.writers[e].rows else None,
                     "quadros": len(self.writers[e].rows),
                     "fps_efetivo": round(eff[e], 2),
                     "fps_camera_no_inicio": round(self.cam_fps[e], 2),
@@ -1472,8 +1611,19 @@ class Recorder:
                 "segmentos": self.segment,
                 "fps_alvo": self.target,
                 "modo": MODES[self.mode_key]["rotulo"],
-                "video_lado_a_lado": PAIR_FILE if PAIR_FILE in made else None,
-                "video_lado_a_lado_com_extra": TRIPLE_FILE if TRIPLE_FILE in made else None,
+                "formato_video": self.video_format,
+                "codec_mp4": codec,
+                "video_lado_a_lado": final_name[PAIR_FILE] if PAIR_FILE in made else None,
+                "video_lado_a_lado_com_extra": final_name[TRIPLE_FILE] if TRIPLE_FILE in made else None,
+                "camera_lenta": ({
+                    "fator": f"1/{SLOW_FACTOR}",
+                    "videos": [final_name[SLOW_FILES[k]] for k in (PAIR_FILE, TRIPLE_FILE) if SLOW_FILES[k] in made],
+                    "fps_gravado": round(sbs_fps, 2),
+                    "fps_reproducao": round(sbs_fps / SLOW_FACTOR, 2),
+                    "observacao": f"Mesmos quadros do vídeo lado a lado, tocando a 1/{SLOW_FACTOR} da "
+                                  "velocidade real (feito quando a gravação passa de "
+                                  f"{SLOW_MIN_FPS:.0f} fps). O tempo no canto continua em segundos reais.",
+                } if slow and any(SLOW_FILES[k] in made for k in (PAIR_FILE, TRIPLE_FILE)) else None),
                 "olhos": {e: info(e) for e in EYES},
                 "camera_extra": info(EXTRA) if EXTRA in self.writers else None,
                 "observacao": ("Vídeos na vista do examinador (OD à esquerda). Pausas não aparecem nos "
@@ -1481,6 +1631,9 @@ class Recorder:
                                "t_s é o relógio do computador na chegada do quadro; t_driver_s, quando "
                                "existe, é o timestamp do driver V4L2."),
             }
+            if mp4_fail:
+                self.summary["aviso_mp4"] = ("Não foi possível converter para MP4; ficaram em AVI: "
+                                             + ", ".join(mp4_fail))
             if self.pupil:
                 self.summary["pupila"] = {
                     "arquivo": "pupila.csv",
@@ -2928,6 +3081,9 @@ if tk is not None:
             self.fps_lbl.pack(side="left")
             self.pupil_btn = RoundButton(r1, "◎  Medir pupila", self.toggle_pupil, font=F["btn"])
             self.pupil_btn.pack(side="right")
+            self.fmt_seg = Segmented(r1, [("mp4", "MP4"), ("avi", "AVI")], self.on_format, F["btn"])
+            self.fmt_seg.pack(side="right", padx=(0, 14))
+            tk.Label(r1, text="Formato", font=F["small"], fg=C["muted"], bg=C["card"]).pack(side="right", padx=(0, 8))
             self.eff_lbl = tk.Label(r1, text="", font=F["small"], fg=C["muted"], bg=C["card"], anchor="w",
                                     justify="left")
             self.eff_lbl.pack(side="left", padx=(10, 0), fill="x", expand=True)
@@ -2976,6 +3132,7 @@ if tk is not None:
             self.slider.set_range(1, MODES[g["modo"]]["fps"])
             self.slider.set(g["fps"])
             self.pupil_btn.set_selected(bool(g.get("pupila")))
+            self.fmt_seg.set(g.get("formato", "mp4"))
             self._layout_previews()
             self._update_buttons()
 
@@ -3033,6 +3190,13 @@ if tk is not None:
             self.app.save_cfg()
             self.app.rig.set_mode(k)
 
+        def on_format(self, k):
+            if self.rec and self.rec.active_registro:
+                return
+            self.fmt_seg.set(k)
+            self.app.cfg["gravacao"]["formato"] = k
+            self.app.save_cfg()
+
         def on_fps(self, v):
             self.app.cfg["gravacao"]["fps"] = v
             if self._save_job:
@@ -3065,7 +3229,8 @@ if tk is not None:
             elif rig.cams[EXTRA].index is not None and not rig.cams[EXTRA].ok:
                 self.app.toast.show("Câmera extra sem imagem — gravando só os olhos.", "warn", 5000)
             self.rec = Recorder(rig, Path(self.app.cfg["saida"]), self.app.patient_raw(),
-                                self.slider.value, rig.mode_key, pupil=bool(self.app.cfg["gravacao"].get("pupila")))
+                                self.slider.value, rig.mode_key, pupil=bool(self.app.cfg["gravacao"].get("pupila")),
+                                video_format=self.app.cfg["gravacao"].get("formato", "mp4"))
             try:
                 self.rec.start()
             except Exception as ex:
@@ -3141,6 +3306,7 @@ if tk is not None:
             self.mode_seg.set_enabled(not active and st != "saving")
             self.slider.set_enabled(not active and st != "saving")
             self.pupil_btn.set_enabled(not active and st != "saving")
+            self.fmt_seg.set_enabled(not active and st != "saving")
 
         def tick(self):
             rig, rec = self.app.rig, self.rec
@@ -3212,6 +3378,11 @@ if tk is not None:
                 x = rec.summary.get("camera_extra")
                 extra = f" · extra {x['quadros']} a {x['fps_efetivo']:.1f} fps" if x else ""
                 pup = " · pupila medida" if rec.pupil else ""
+                if rec.summary.get("camera_lenta"):
+                    pup += f" · câmera lenta 1/{SLOW_FACTOR}"
+                pup += f" · {rec.video_format.upper()}"
+                if rec.summary.get("aviso_mp4"):
+                    pup += " (alguns ficaram em AVI)"
                 self.saved_lbl.configure(
                     text=f"✓ Salvo em {rec.saved_path.name}   ·   OD {s['OD']['quadros']} quadros a "
                          f"{s['OD']['fps_efetivo']:.1f} fps · OE {s['OE']['quadros']} a {s['OE']['fps_efetivo']:.1f} fps"
