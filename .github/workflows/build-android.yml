@@ -43,6 +43,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.apk --prerelease \
-            --title "OculoDiag Android ${GITHUB_REF_NAME#android-v} (teste)" \
-            --notes "APK de teste. Instale no aparelho (permita 'instalar apps desconhecidos'). Requer Android 10 ou mais novo, com USB OTG."
+          ver="${GITHUB_REF_NAME#android-v}"
+          notes="Instale no aparelho (permita 'instalar apps desconhecidos'). Requer Android 10 ou mais novo, com USB OTG."
+          if [[ "$ver" == *teste* ]]; then
+            gh release create "${GITHUB_REF_NAME}" dist/*.apk --prerelease \
+              --title "OculoDiag Android ${ver} (teste)" --notes "APK de teste. ${notes}"
+          else
+            # release estável do Android; o "Latest" continua sendo a versão Windows
+            gh release create "${GITHUB_REF_NAME}" dist/*.apk --latest=false \
+              --title "OculoDiag Android ${ver}" --notes "OculoDiag para Android ${ver}. ${notes}"
+          fi

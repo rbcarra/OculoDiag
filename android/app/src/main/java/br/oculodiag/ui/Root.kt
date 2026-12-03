@@ -38,10 +38,6 @@ fun Root(app: OculoApp) {
                 verticalAlignment = Alignment.CenterVertically) {
                 Label("OculoDiag", C.text, 19.sp, bold = true)
                 Label("motilidade ocular · IR", C.muted, 11.sp, modifier = Modifier.padding(start = 8.dp, end = 6.dp))
-                if (app.cfg.simular) {
-                    Text(" SIMULAÇÃO ", color = C.okInk, fontSize = 10.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(C.warn))
-                }
                 HSpace(14.dp)
                 Segmented(listOf("cam" to "1 Câmeras", "mot" to "2 Motilidade", "rec" to "3 Gravação", "pup" to "4 Pupila"),
                     app.current, { app.show(it) }, height = 34.dp)

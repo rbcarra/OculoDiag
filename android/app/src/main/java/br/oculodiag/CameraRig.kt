@@ -151,7 +151,8 @@ class CameraRig(private val ctx: Context, val cfg: Config, private val saveCb: (
         val eyeIdx = eyeCandidates()
         val used = mutableSetOf<Int>()
         val out = mutableMapOf<String, Int?>()
-        for (e in ROLES) {
+        out[EXTRA] = null                 // versão mobile: só as câmeras dos olhos
+        for (e in EYES) {
             val cc = cfg.cameras.getValue(e)
             var idx: Int? = cc.id?.let { byId[it] }
             // a extra só volta pelo número se não tinha id (o número muda entre conexões)

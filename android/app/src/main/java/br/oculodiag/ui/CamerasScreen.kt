@@ -131,19 +131,6 @@ class CamerasCtl(app: OculoApp) : ScreenCtl(app) {
             app.toast("Procurando câmeras…", "info", 2000)
         }
     }
-
-    fun toggleSim() {
-        if (app.rig.busy) return
-        if (app.rec.rec?.activeRegistro == true || app.pup.running) {
-            app.toast("Termine o registro antes de mudar.", "warn")
-            return
-        }
-        roiCancel()
-        app.cfg.simular = !app.cfg.simular
-        app.saveCfg()
-        app.rig.reload()
-        app.toast(if (app.cfg.simular) "Simulação ligada: olhos sintéticos, sem câmeras." else "Simulação desligada.", "info")
-    }
 }
 
 private val STEPS = listOf(
@@ -152,7 +139,6 @@ private val STEPS = listOf(
         "Se for para o outro lado, use Espelhar.",
     "3" to "O olho direito (OD) fica à esquerda da tela. Se estiverem trocados, use ⇄ Trocar.",
     "4" to "Recorte (✂) a região de cada olho para centralizá-lo. O recorte vale para a motilidade, a pupila e a gravação.",
-    "5" to "Câmera extra (opcional: a câmera do aparelho ou outra USB): escolha com ◀ ▶. Ela só é gravada na tela Gravação.",
 )
 
 @Composable
@@ -189,16 +175,13 @@ fun CamerasScreen(app: OculoApp) {
                 Label("Trocar\nOD ↔ OE", C.muted, 11.sp, modifier = Modifier.padding(top = 4.dp))
             }
             CamColumn(app, "OE", Modifier.weight(1f))
-            HSpace(12.dp)
-            CamColumn(app, EXTRA, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RBtn("Procurar / reconectar câmeras", { ctl.reconnect() }, enabled = !rig.busy)
-            HSpace(8.dp)
-            RBtn(if (app.cfg.simular) "Simulação: ligada" else "Simulação: desligada", { ctl.toggleSim() },
-                kind = "ghost", selected = app.cfg.simular)
             Label("Salvar em: Documentos/${Storage.PUBLIC_DIR}", C.muted, 12.sp,
                 modifier = Modifier.weight(1f).padding(start = 12.dp))
+            Label("Grupo de Neuroengenharia HCFMUSP, de Rafael B Carra. Faça bom uso!", C.muted, 11.sp,
+                modifier = Modifier.padding(start = 12.dp))
         }
     }
 }

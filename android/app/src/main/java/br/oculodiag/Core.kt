@@ -184,7 +184,6 @@ class Config(sim: Boolean = false) {
             val cfg = Config()
             try {
                 val data = JSONObject(file.readText())
-                cfg.simular = data.optBoolean("simular", false)
                 val cams = data.optJSONObject("cameras")
                 for (e in ROLES) {
                     val c = cams?.optJSONObject(e) ?: continue
@@ -205,7 +204,9 @@ class Config(sim: Boolean = false) {
                 android.util.Log.w("OculoDiag", "[config] ignorando ${file.name}: $ex")
             }
             for (e in ROLES) cfg.cameras.getValue(e).roi = cleanRoi(cfg.cameras.getValue(e).roi)
-            cfg.cameras.getValue(EXTRA).roi = null
+            // versão mobile: sem câmera extra e sem simulação (mesmo em configurações antigas)
+            cfg.cameras[EXTRA] = CamCfg(rotation = 0)
+            cfg.simular = false
             if (cfg.gravModo !in MODES) cfg.gravModo = "rapido"
             return cfg
         }
