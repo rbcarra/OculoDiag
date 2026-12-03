@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- qualquer câmera UVC (classe de vídeo 0x0E) -->
+    <usb-device class="14" />
+</resources>
