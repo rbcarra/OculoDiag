@@ -87,16 +87,146 @@ private fun std(v: IntArray): Double {
     return sqrt(s / v.size)
 }
 
+const val LIMBUS_SECTOR_DEG = 35.0    // meia abertura dos setores horizontais (3 e 9 h)
+const val LIMBUS_STEP_DEG = 2.5
+
+/** Círculo de mínimos quadrados (Kåsa) pelos pontos, ou null. */
+private fun circleLsq(xs: DoubleArray, ys: DoubleArray): Triple<Double, Double, Double>? {
+    // [2x 2y 1]·[cx cy c] = x²+y²  ->  equações normais 3×3 (Cramer)
+    var a11 = 0.0; var a12 = 0.0; var a13 = 0.0; var a22 = 0.0; var a23 = 0.0; val a33 = xs.size.toDouble()
+    var b1 = 0.0; var b2 = 0.0; var b3 = 0.0
+    for (i in xs.indices) {
+        val x = 2 * xs[i]; val y = 2 * ys[i]; val q = xs[i] * xs[i] + ys[i] * ys[i]
+        a11 += x * x; a12 += x * y; a13 += x; a22 += y * y; a23 += y
+        b1 += x * q; b2 += y * q; b3 += q
+    }
+    fun det(m11: Double, m12: Double, m13: Double, m21: Double, m22: Double, m23: Double,
+            m31: Double, m32: Double, m33: Double) =
+        m11 * (m22 * m33 - m23 * m32) - m12 * (m21 * m33 - m23 * m31) + m13 * (m21 * m32 - m22 * m31)
+    val d = det(a11, a12, a13, a12, a22, a23, a13, a23, a33)
+    if (abs(d) < 1e-9) return null
+    val cx = det(b1, a12, a13, b2, a22, a23, b3, a23, a33) / d
+    val cy = det(a11, b1, a13, a12, b2, a23, a13, b3, a33) / d
+    val c = det(a11, a12, b1, a12, a22, b2, a13, a23, b3) / d
+    return Triple(cx, cy, sqrt(max(1e-9, c + cx * cx + cy * cy)))
+}
+
+/**
+ * Borda da íris (limbo) medida só nos setores HORIZONTAIS, onde pálpebra,
+ * cílios e sobrancelha não cobrem a íris -- é também onde se define o
+ * diâmetro horizontal (HVID) de 11,7 mm. Em cada raio a partir de (cx, cy), a
+ * borda escuro->claro (íris->esclera) mais forte; círculo por RANSAC (amostras
+ * com os dois lados) e refinado nos inliers. `rMin` (além da borda da pupila)
+ * evita confundir a pupila dilatada com o limbo. (cx, cy, r) ou null.
+ */
+fun limbusFit(gMat: Mat, cx: Double, cy: Double, rRef: Double, rMin: Double? = null): Triple<Double, Double, Double>? {
+    val w = gMat.cols(); val h = gMat.rows()
+    val r0 = max(rRef * 0.70, rMin ?: 0.0); val r1 = rRef * 1.35
+    val nr = r1.toInt() - r0.toInt() + 1
+    if (nr < 6) return null
+    val rs = DoubleArray(nr) { (r0.toInt() + it).toDouble() }
+    val half = ArrayList<Double>()
+    run { var a = -LIMBUS_SECTOR_DEG; while (a <= LIMBUS_SECTOR_DEG + 1e-6) { half += a; a += LIMBUS_STEP_DEG } }
+    val nh = half.size
+    val nAng = 2 * nh
+    val angs = DoubleArray(nAng) { Math.toRadians(if (it < nh) half[it] else 180.0 + half[it - nh]) }
+    // só a região dos raios (mais rápido que a imagem inteira)
+    val m = r1.toInt() + 8
+    val x0 = max(0, cx.toInt() - m); val y0 = max(0, (cy - r1 * 0.6).toInt() - 8)
+    val x1 = min(w, cx.toInt() + m + 1); val y1 = min(h, (cy + r1 * 0.6).toInt() + 9)
+    if (x1 - x0 < 8 || y1 - y0 < 8) return null
+    val sub = gMat.submat(y0, y1, x0, x1)
+    val bl = Mat()
+    Imgproc.GaussianBlur(sub, bl, Size(0.0, 0.0), max(1.0, rRef * 0.035))
+    sub.release()
+    val bg = Gray.of(bl)
+    bl.release()
+    val bw = bg.w; val bh = bg.h
+    /** Amostra bilinear (fora do recorte = 0, como o cv2.remap). */
+    fun sample(x: Double, y: Double): Double {
+        val xi = kotlin.math.floor(x).toInt(); val yi = kotlin.math.floor(y).toInt()
+        val fx = x - xi; val fy = y - yi
+        fun v(xx: Int, yy: Int) = if (xx in 0 until bw && yy in 0 until bh) bg[xx, yy].toDouble() else 0.0
+        return (v(xi, yi) * (1 - fx) + v(xi + 1, yi) * fx) * (1 - fy) + (v(xi, yi + 1) * (1 - fx) + v(xi + 1, yi + 1) * fx) * fy
+    }
+    val kIdx = IntArray(nAng); val strength = DoubleArray(nAng); val inside = BooleanArray(nAng)
+    val prof = DoubleArray(nr)
+    for (a in 0 until nAng) {
+        val ca = cos(angs[a]); val sa = sin(angs[a])
+        var ins = true
+        for (j in 0 until nr) {
+            val x = cx + ca * rs[j]; val y = cy + sa * rs[j]
+            if (x < 1 || x > w - 2 || y < 1 || y > h - 2) ins = false
+            prof[j] = sample(x - x0, y - y0)
+        }
+        inside[a] = ins
+        var bi = 0; var bv = Double.NEGATIVE_INFINITY
+        for (j in 0 until nr - 3) {
+            val d = prof[j + 3] - prof[j]
+            if (d > bv) { bv = d; bi = j }
+        }
+        kIdx[a] = bi; strength[a] = bv
+    }
+    val ok = BooleanArray(nAng) { inside[it] && strength[it] > 0 }
+    if (ok.count { it } < 10) return null
+    val thr = max(4.0, 0.4 * median(DoubleArray(ok.count { it }).also { arr ->
+        var k = 0
+        for (a in 0 until nAng) if (ok[a]) arr[k++] = strength[a]
+    }))
+    for (a in 0 until nAng) ok[a] = ok[a] && strength[a] > thr
+    val side = IntArray(nAng) { if (it < nh) 0 else 1 }     // 0 = direita da imagem, 1 = esquerda
+    if ((0 until nAng).count { ok[it] && side[it] == 0 } < 4 || (0 until nAng).count { ok[it] && side[it] == 1 } < 4) return null
+    val px = ArrayList<Double>(); val py = ArrayList<Double>(); val ps = ArrayList<Int>()
+    for (a in 0 until nAng) if (ok[a]) {
+        val rr = rs[kIdx[a]] + 1.5
+        px += cx + cos(angs[a]) * rr; py += cy + sin(angs[a]) * rr; ps += side[a]
+    }
+    val n = px.size
+    val i0 = (0 until n).filter { ps[it] == 0 }; val i1 = (0 until n).filter { ps[it] == 1 }
+    // RANSAC: 80 círculos, cada um com 2 pontos de um lado e 1 do outro
+    val rnd = java.util.Random(1)
+    val tol = max(1.5, rRef * 0.03)
+    var best: BooleanArray? = null; var bestN = 0
+    for (iter in 0 until 80) {
+        val (a_, b_) = if (iter < 40) i0 to i1 else i1 to i0
+        val p1 = a_[rnd.nextInt(a_.size)]; val p2 = a_[rnd.nextInt(a_.size)]; val p3 = b_[rnd.nextInt(b_.size)]
+        if (p1 == p2) continue
+        val xa = px[p1]; val ya = py[p1]; val xb = px[p2]; val yb = py[p2]; val xc = px[p3]; val yc = py[p3]
+        val dd = 2 * (xa * (yb - yc) + xb * (yc - ya) + xc * (ya - yb))
+        if (abs(dd) < 1e-6) continue
+        val qa = xa * xa + ya * ya; val qb = xb * xb + yb * yb; val qc = xc * xc + yc * yc
+        val ux = (qa * (yb - yc) + qb * (yc - ya) + qc * (ya - yb)) / dd
+        val uy = (qa * (xc - xb) + qb * (xa - xc) + qc * (xb - xa)) / dd
+        val ur = hypot(xa - ux, ya - uy)
+        if (ur < r0 || ur > r1) continue
+        val inl = BooleanArray(n) { abs(hypot(px[it] - ux, py[it] - uy) - ur) <= tol }
+        var cnt = 0; var c0 = 0; var c1 = 0
+        for (k in 0 until n) if (inl[k]) { cnt++; if (ps[k] == 0) c0++ else c1++ }
+        if (cnt > bestN && c0 >= 3 && c1 >= 3) { best = inl; bestN = cnt }
+    }
+    val b = best ?: return null
+    if (bestN < 12) return null
+    val xs = DoubleArray(bestN); val ys = DoubleArray(bestN)
+    var k = 0
+    for (i in 0 until n) if (b[i]) { xs[k] = px[i]; ys[k] = py[i]; k++ }
+    val (fx, fy, fr) = circleLsq(xs, ys) ?: return null
+    if (fr < r0 || fr > r1 || hypot(fx - cx, fy - cy) > 0.35 * rRef) return null
+    return Triple(fx, fy, fr)
+}
+
 /**
  * Acha íris e pupila quadro a quadro (um por olho, guarda estado).
  *
- * 1. Íris: círculo de Hough só na faixa de tamanho esperada, mais escuro que
- *    a volta e com o reflexo dos LEDs dentro.
+ * 1. Íris (localização): círculo de Hough só na faixa de tamanho esperada,
+ *    mais escuro que a volta e com o reflexo dos LEDs dentro.
  * 2. Pupila: 'starburst' a partir de alguns pontos de partida dentro da íris;
  *    em cada raio, a borda escuro->claro mais forte na faixa possível; elipse
  *    nas bordas coerentes. Reflexos são apagados antes.
- * O raio da íris não muda: a mediana das medidas serve para estreitar a busca
- * e é a régua da pupila (mm = razão × 11,7 mm).
+ * 3. Íris (medida): limbo só nos setores horizontais (limbusFit), a partir do
+ *    centro da pupila; se o centro mudou, a pupila é refeita. Pupila fora do
+ *    centro da íris (> 0,3 raio) = medida descartada.
+ * O raio da íris não muda: a mediana das medidas do limbo serve para
+ * estreitar a busca e é a régua da pupila (mm = razão × 11,7 mm).
  */
 class PupilTracker(irisRPx: Double = IRIS_R_PX) {
     private val rPrior = irisRPx
@@ -316,7 +446,6 @@ class PupilTracker(irisRPx: Double = IRIS_R_PX) {
         val gMat = g.toMat()
         try {
             var iris = findIris(g, gMat)
-            val hough = iris != null
             val p0 = prev
             if (iris == null && p0 != null && miss < 10) {
                 val a = diskMean(g, p0.first, p0.second, 0.0, p0.third * 0.85)
@@ -326,18 +455,39 @@ class PupilTracker(irisRPx: Double = IRIS_R_PX) {
                 miss += 1
                 return null
             }
-            val p = findPupil(g, gMat, Triple(iris.first, iris.second, if (learned) rIris else iris.third))
+            // O Hough só LOCALIZA: o círculo inteiro é puxado para cima pelos
+            // cílios e pela dobra da pálpebra. Centro e raio vêm do limbo medido
+            // nos lados (3 e 9 h), a partir do centro da pupila e além da borda
+            // dela; só essas medidas ensinam o raio da íris.
+            val rRef = if (learned) rIris else iris.third
+            var p = findPupil(g, gMat, Triple(iris.first, iris.second, rRef))
+            var limb = if (p != null && p.conf >= PUPIL_MIN_CONF) limbusFit(gMat, p.px, p.py, rRef, 1.15 * p.rp + 2)
+            else limbusFit(gMat, iris.first, iris.second, rRef)
+            if (limb != null && learned && (limb.third < 0.88 * rRef || limb.third > 1.12 * rRef)) limb = null
+            var ir: Double
+            if (limb != null) {
+                ir = if (learned) rIris else limb.third
+                if (p == null || hypot(p.px - limb.first, p.py - limb.second) > 0.15 * ir)
+                    p = findPupil(g, gMat, Triple(limb.first, limb.second, ir))   // a íris mudou de lugar: procura de novo
+                iris = limb
+            } else ir = rRef
             if (p == null || p.conf < PUPIL_MIN_CONF) {
                 miss += 1
                 return null
             }
-            miss = 0
-            prev = iris
-            if (hough) {
-                irisR.addLast(iris.third)
-                while (irisR.size > 150) irisR.removeFirst()
+            // pupila e íris são quase concêntricas; um centro da íris fora do lugar
+            // (pálpebra, sobrancelha) faz a "pupila" virar a própria íris
+            if (limb != null && hypot(p.px - iris.first, p.py - iris.second) > 0.3 * ir) {
+                miss += 1
+                return null
             }
-            val ir = if (learned) rIris else iris.third
+            miss = 0
+            prev = Triple(iris.first, iris.second, ir)
+            if (limb != null) {
+                irisR.addLast(limb.third)
+                while (irisR.size > 150) irisR.removeFirst()
+                ir = if (learned) rIris else limb.third
+            }
             val ratio = p.rp / ir
             return PupilReading(p.px, p.py, p.rp, p.ell, Triple(iris.first, iris.second, ir), ratio,
                 ratio * HVID_MM, p.conf)
@@ -457,35 +607,111 @@ fun analyzePupilVideo(path: File, total: Int = 0, progress: ((Double) -> Unit)? 
 //  Avaliação da pupila (tela 4)
 // ════════════════════════════════════════════════════════════════════════
 
-class PupilSample(val t: Double, val mm: Double, val ratio: Double, val diamPx: Double, val irisPx: Double, val conf: Double)
+// Limpeza da série de medidas (vale para os dois exames). Uma medida só é
+// aceita se estiver perto da TENDÊNCIA dos vizinhos (±0,5 s; filtro de Hampel
+// sobre uma reta robusta de Theil–Sen, para não cortar a contração rápida
+// real): pupila não muda 4 mm num quadro, então um quadro em que a íris caiu
+// na pálpebra (e a "pupila" virou a íris) é descartado mesmo em rajadas. A
+// decisão sai com 0,5 s de atraso (precisa dos vizinhos dos dois lados).
+const val HAMPEL_HALF_S = 0.5
+const val HAMPEL_K = 3.0             // desvios (MAD) aceitos
+const val HAMPEL_MIN_MM = 0.3        // tolerância mínima, mm
+const val HAMPEL_MIN_N = 5           // amostras na janela para poder julgar
+const val HAMPEL_MAX_SPREAD_MM = 0.8 // janela espalhada demais em volta da reta (1,4826·MAD): nada é confiável
+const val PUPIL_MAX_SPEED = 8.0      // mm/s: inclinação máxima aceita para a reta (fisiológico: ~3–6 mm/s)
+// "Ilhas": trechos curtos separados do resto por saltos impossíveis (ou falhas)
+// e diferentes do entorno -- p. ex. meia piscada: a pupila "pula" de 4 para 2
+// mm num quadro, fica 0,3 s e volta. A reta robusta aceitaria se forem maioria.
+const val JUMP_GAP_S = 0.25          // falha maior que isso separa trechos
+const val JUMP_MM = 0.4              // salto entre quadros vizinhos > 0,4 mm + 6 mm/s·Δt
+const val JUMP_SPEED = 6.0
+const val ISLAND_S = 0.45            // trecho mais curto que isso pode ser ilha
+const val ISLAND_MM = 0.5            // ... se a mediana dele difere do entorno (±1 s) por mais que isso
+const val SMOOTH_S = 0.25            // extremos: mediana dos válidos dos últimos 0,25 s
+const val LIGHT_S = 0.3              // luz: média dos últimos 0,3 s
+const val DPAR_LIMIAR_MM = 0.3       // diferença entre os lados que o laudo destaca
+const val DPAR_MIN_LUZ = 8.0         // variação mínima de luz (pontos %) para considerar o lado estimulado
+const val DPAR_DIF_LUZ = 15.0        // estímulo muito diferente entre os lados: avisa
 
-class Extreme(val mm: Double, val ratio: Double, val t: Double, val frame: Frame, val reading: PupilReading)
+/** Luz relativa no olho: brilho médio da imagem da câmera, 0–100 %. A câmera
+ *  regula a exposição sozinha, então é uma medida RELATIVA (serve para saber
+ *  qual olho está sob a lanterna e quando). */
+fun frameLight(img: Img): Double {
+    val m = img.toMat()
+    val small = Mat()
+    Imgproc.resize(m, small, Size(64.0, 48.0), 0.0, 0.0, Imgproc.INTER_AREA)
+    m.release()
+    val mean = Core.mean(small)
+    small.release()
+    return (mean.`val`[0] + mean.`val`[1] + mean.`val`[2]) / 3.0 / 2.55
+}
+
+class PupilSample(val t: Double, val mm: Double, val ratio: Double, val diamPx: Double, val irisPx: Double,
+                  val conf: Double, val valid: Boolean, val luz: Double?)
+
+class LightSample(val t: Double, val v: Double)
+
+/** Um extremo com a foto. No DPAR: `luzes` = luz nos dois olhos no instante;
+ *  `estimulo` = quanto aquele lado estava estimulado (pontos %). */
+class Extreme(val mm: Double, val ratio: Double, val t: Double, val frame: Frame, val reading: PupilReading,
+              val luz: Double? = null, val luzes: Map<String, Double>? = null, val estimulo: Double? = null)
 
 class PupilSnapshot(
+    val mode: String,
     val series: Map<String, List<PupilSample>>,
+    val light: Map<String, List<LightSample>>,
     val extremes: Map<String, Map<String, Extreme?>>,
     val duracao: Double,
 )
 
-val PUPIL_EXTREMES = listOf(
-    Triple("max", "Maior pupila", "menos luz · midríase"),
-    Triple("min", "Menor pupila", "mais luz · miose"),
+val PUPIL_KINDS = mapOf(
+    "luz" to listOf(
+        Triple("max", "Maior pupila", "menos luz · midríase"),
+        Triple("min", "Menor pupila", "mais luz · miose"),
+    ),
+    "dpar" to listOf(
+        Triple("luz_OD", "Luz em OD", "lanterna no olho direito"),
+        Triple("luz_OE", "Luz em OE", "lanterna no olho esquerdo"),
+        Triple("escuro", "Menor luz", "penumbra"),
+    ),
 )
+val KIND_FILES = mapOf("max" to "maior", "min" to "menor", "luz_OD" to "luz_em_OD", "luz_OE" to "luz_em_OE",
+    "escuro" to "menor_luz")
+val PUPIL_TITLES = mapOf("luz" to "Pupila · resposta à luz", "dpar" to "DPAR · defeito pupilar aferente relativo")
 
-/** Estado de uma avaliação de pupila: série de medidas e, por olho, o maior e
- *  o menor diâmetro com a foto. Um extremo só é aceito pela MEDIANA das
- *  últimas medidas (~0,2 s), não por um quadro isolado. A foto guardada é a
- *  do quadro cuja medida está mais perto dessa mediana. */
-class PupilExam {
+fun otherEye(e: String) = EYES[1 - EYES.indexOf(e)]
+
+/**
+ * Estado de uma avaliação de pupila (modo "luz" ou "dpar"): série de medidas,
+ * luz de cada câmera e, por olho, os extremos com a foto.
+ *
+ * Medidas com confiança baixa nem entram; as outras passam pelo filtro (acima)
+ * e só as válidas formam os extremos, pela mediana dos últimos 0,25 s (a foto é
+ * a do quadro mais perto dessa mediana).
+ *
+ * "luz":  maior e menor pupila.
+ * "dpar": a pupila de CADA olho com a lanterna em OD, com a lanterna em OE (a
+ *         menor pupila enquanto aquele lado está perto do máximo de estímulo)
+ *         e com a menor luz no próprio olho (a maior pupila). Estímulo de um
+ *         lado = quanto a luz daquela câmera subiu acima do próprio mínimo,
+ *         menos o quanto a do outro olho subiu (luz da sala não conta).
+ */
+class PupilExam(val mode: String = "luz") {
     companion object {
-        const val WINDOW = 5
         const val MIN_CONF = 0.5
     }
 
+    private class Pend(val t: Double, val fr: Frame, val rd: PupilReading)
+
+    val kinds = PUPIL_KINDS.getValue(mode).map { it.first }
     private val lock = Object()
     private val series = EYES.associateWith { ArrayList<PupilSample>() }
-    private val extremes = EYES.associateWith { mutableMapOf<String, Extreme?>("max" to null, "min" to null) }
-    private val recent = EYES.associateWith { ArrayDeque<Triple<Double, Frame, PupilReading>>() }
+    private val light = EYES.associateWith { ArrayList<LightSample>() }
+    private val extremes = EYES.associateWith { kinds.associateWith<String, Extreme?> { null }.toMutableMap() }
+    private val mmq = EYES.associateWith { ArrayDeque<Pair<Double, Double>>() }   // (t, mm) recentes
+    private val pending = EYES.associateWith { ArrayDeque<Pend>() }               // à espera dos vizinhos
+    private val valid = EYES.associateWith { ArrayDeque<Pend>() }                 // válidos recentes
+    private val lumRange = EYES.associateWith { doubleArrayOf(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY) }
     val t0 = monotonic()
     @Volatile var tEnd: Double? = null
         private set
@@ -497,36 +723,206 @@ class PupilExam {
     fun add(eye: String, fr: Frame, rd: PupilReading?) {
         if (tEnd != null) return
         val t = fr.t - t0
+        val lum = frameLight(fr.img)
         synchronized(lock) {
-            val rec = recent.getValue(eye)
-            if (rd == null || rd.conf < MIN_CONF) {
-                rec.clear()    // piscada / perda: recomeça a janela
-                return
+            if (tEnd != null) return
+            light.getValue(eye) += LightSample(t, lum)
+            if (rd != null && rd.conf >= MIN_CONF) {
+                mmq.getValue(eye).addLast(t to rd.mm)
+                pending.getValue(eye).addLast(Pend(t, fr, rd))
             }
-            series.getValue(eye) += PupilSample(t, rd.mm, rd.ratio, 2 * rd.r, 2 * rd.iris.third, rd.conf)
-            rec.addLast(Triple(t, fr, rd))
-            while (rec.size > WINDOW) rec.removeFirst()
-            if (rec.size < WINDOW) return
-            val med = median(rec.map { it.third.mm }.toDoubleArray())
-            val near = rec.minBy { abs(it.third.mm - med) }
-            for (kind in listOf("max", "min")) {
-                val cur = extremes.getValue(eye)[kind]
-                if (cur == null || (if (kind == "max") med > cur.mm else med < cur.mm)) {
-                    // sem o quadro inteiro: só a imagem recortada interessa
-                    val f = near.second
-                    extremes.getValue(eye)[kind] = Extreme(med, med / HVID_MM, near.first,
-                        Frame(f.img, f.t, f.tDrv, f.n), near.third)
-                    changed += 1
-                }
+            advance(eye, t, false)
+        }
+    }
+
+    private fun advance(eye: String, tNow: Double, final: Boolean) {
+        val pend = pending.getValue(eye)
+        val mq = mmq.getValue(eye)
+        // no fim não há vizinhos depois: os últimos usam a última janela inteira
+        val last = if (final && mq.isNotEmpty()) mq.last().first else null
+        while (pend.isNotEmpty() && (final || pend.first().t <= tNow - HAMPEL_HALF_S)) judge(eye, pend.removeFirst(), last)
+        while (mq.isNotEmpty() && mq.first().first < tNow - 2.5 * HAMPEL_HALF_S) mq.removeFirst()
+    }
+
+    private fun island(eye: String, t: Double, hi: Double): Boolean {
+        val seq = mmq.getValue(eye).filter { it.first >= t - 1.0 && it.first <= hi }
+        val k = seq.indexOfFirst { it.first == t }
+        if (k < 0) return false
+        fun brk(a: Pair<Double, Double>, b: Pair<Double, Double>) =
+            b.first - a.first > JUMP_GAP_S || abs(b.second - a.second) > JUMP_MM + JUMP_SPEED * (b.first - a.first)
+        var i0 = k; var i1 = k
+        while (i0 > 0 && !brk(seq[i0 - 1], seq[i0])) i0--
+        while (i1 < seq.size - 1 && !brk(seq[i1], seq[i1 + 1])) i1++
+        val run = DoubleArray(i1 - i0 + 1) { seq[i0 + it].second }
+        val ctx = (seq.subList(0, i0) + seq.subList(i1 + 1, seq.size)).map { it.second }.toDoubleArray()
+        return seq[i1].first - seq[i0].first < ISLAND_S && ctx.size >= max(HAMPEL_MIN_N, run.size) &&
+            abs(median(run) - median(ctx)) > ISLAND_MM
+    }
+
+    private fun lightAt(eye: String, t: Double): Double? {
+        val l = light.getValue(eye)
+        var sum = 0.0; var n = 0
+        for (i in l.indices.reversed()) {
+            val s = l[i]
+            if (s.t > t) continue
+            if (s.t < t - LIGHT_S) break
+            sum += s.v; n++
+        }
+        return if (n > 0) sum / n else null
+    }
+
+    private fun judge(eye: String, s: Pend, last: Double?) {
+        val t = s.t
+        var lo = t - HAMPEL_HALF_S; var hi = t + HAMPEL_HALF_S
+        if (last != null && hi > last) { lo = min(lo, last - 2 * HAMPEL_HALF_S); hi = last }
+        val win = mmq.getValue(eye).filter { it.first in lo..hi }
+        var ok = false
+        if (win.size >= HAMPEL_MIN_N && !island(eye, t, hi)) {
+            val tw = DoubleArray(win.size) { win[it].first - t }
+            val w = DoubleArray(win.size) { win[it].second }
+            // Theil–Sen: mediana das inclinações entre pares (robusta a rajadas)
+            val slopes = ArrayList<Double>()
+            for (i in tw.indices) for (j in i + 1 until tw.size) {
+                val dt = tw[j] - tw[i]
+                if (dt > 0.05) slopes += (w[j] - w[i]) / dt
             }
+            val slope = (if (slopes.isNotEmpty()) median(slopes.toDoubleArray()) else 0.0)
+                .coerceIn(-PUPIL_MAX_SPEED, PUPIL_MAX_SPEED)
+            val res = DoubleArray(w.size) { w[it] - slope * tw[it] }
+            val med = median(res)
+            val mad = 1.4826 * median(DoubleArray(res.size) { abs(res[it] - med) })
+            ok = mad <= HAMPEL_MAX_SPREAD_MM && abs(s.rd.mm - med) <= max(HAMPEL_MIN_MM, HAMPEL_K * mad)
+        }
+        val lum = lightAt(eye, t)
+        series.getValue(eye) += PupilSample(t, s.rd.mm, s.rd.ratio, 2 * s.rd.r, 2 * s.rd.iris.third, s.rd.conf, ok, lum)
+        if (!ok) return
+        val v = valid.getValue(eye)
+        v.addLast(s)
+        while (v.isNotEmpty() && v.first().t < t - SMOOTH_S) v.removeFirst()
+        if (v.size < 3) return
+        val med = median(v.map { it.rd.mm }.toDoubleArray())
+        val near = v.minBy { abs(it.rd.mm - med) }
+        update(eye, med, near, lum)
+    }
+
+    private fun update(eye: String, mm: Double, near: Pend, lum: Double?) {
+        val ex = extremes.getValue(eye)
+        val want = HashMap<String, Boolean>()
+        val scores = HashMap<String, Double>()
+        var lums: Map<String, Double>? = null
+        if (mode == "luz") {
+            for ((k, cur) in ex) want[k] = cur == null || (if (k == "max") mm > cur.mm else mm < cur.mm)
+        } else {
+            val l = EYES.associateWith { lightAt(it, near.t) }
+            if (l.values.any { it == null }) return
+            lums = l.mapValues { it.value!! }
+            for (x in EYES) {
+                val lr = lumRange.getValue(x)
+                lr[0] = min(lr[0], lums.getValue(x)); lr[1] = max(lr[1], lums.getValue(x))
+            }
+            val exc = EYES.associateWith { lums.getValue(it) - lumRange.getValue(it)[0] }
+            val tol = EYES.associateWith { max(3.0, 0.1 * (lumRange.getValue(it)[1] - lumRange.getValue(it)[0])) }
+            for (x in EYES) {
+                val sc = exc.getValue(x) - exc.getValue(otherEye(x))
+                val k = "luz_$x"
+                val cur = ex[k]
+                scores[k] = sc
+                // mais estímulo daquele lado que o recorde, ou parecido e pupila menor
+                val ce = cur?.estimulo
+                want[k] = cur == null || ce == null || sc > ce + tol.getValue(x) ||
+                    (sc >= ce - tol.getValue(x) && mm < cur.mm)
+            }
+            val d = ex["escuro"]
+            val own = lums.getValue(eye)
+            // menos luz no próprio olho que o recorde, ou parecida e pupila maior
+            val dl = d?.luz
+            want["escuro"] = d == null || dl == null || own < dl - tol.getValue(eye) ||
+                (own <= dl + tol.getValue(eye) && mm > d.mm)
+        }
+        for ((k, yes) in want) {
+            if (!yes) continue
+            val f = near.fr
+            // sem o quadro inteiro: só a imagem recortada interessa
+            ex[k] = Extreme(mm, mm / HVID_MM, near.t, Frame(f.img, f.t, f.tDrv, f.n), near.rd,
+                lums?.get(eye) ?: lum, lums, scores[k])
+            changed += 1
         }
     }
 
     fun finish() {
-        tEnd = monotonic()
+        synchronized(lock) {
+            tEnd = monotonic()
+            for (e in EYES) advance(e, Double.POSITIVE_INFINITY, true)
+            changed += 1
+        }
     }
 
     fun snapshot(): PupilSnapshot = synchronized(lock) {
-        PupilSnapshot(series.mapValues { it.value.toList() }, extremes.mapValues { it.value.toMap() }, duration)
+        PupilSnapshot(mode, series.mapValues { it.value.toList() }, light.mapValues { it.value.toList() },
+            extremes.mapValues { it.value.toMap() }, duration)
     }
+}
+
+class EyeSum(val diretaPct: Double?, val consensualPct: Double?, val luzMin: Double?, val luzMax: Double?)
+
+class DparSummary(
+    val olhos: Map<String, EyeSum>,
+    val avisos: List<String>,
+    val difPorOlho: Map<String, Double>,
+    val diferencaMm: Double?,
+    val lado: String?,
+    val texto: String,
+)
+
+/** Comparação entre os lados no DPAR (teste da lanterna alternada). Com a
+ *  lanterna num olho com DPAR as DUAS pupilas ficam maiores do que com a
+ *  lanterna no outro olho. Para cada pupila: (com luz em OD) − (com luz em OE);
+ *  a média dos dois olhos > 0 aponta OD, < 0 aponta OE. Cada pupila é
+ *  comparada com ela mesma, o que cancela anisocoria. */
+fun dparSummary(snap: PupilSnapshot): DparSummary {
+    val ex = snap.extremes
+    val avisos = ArrayList<String>()
+    val olhos = LinkedHashMap<String, EyeSum>()
+    for (e in EYES) {
+        val vals = snap.light[e].orEmpty().map { it.v }
+        val lo = vals.minOrNull(); val hi = vals.maxOrNull()
+        val esc = ex[e]?.get("escuro"); val dire = ex[e]?.get("luz_$e"); val cons = ex[e]?.get("luz_${otherEye(e)}")
+        fun pct(r: Extreme?) = if (r != null && esc != null && esc.mm > 0) 100 * (esc.mm - r.mm) / esc.mm else null
+        olhos[e] = EyeSum(pct(dire), pct(cons), lo, hi)
+        if (lo != null && hi != null && hi - lo < DPAR_MIN_LUZ)
+            avisos += fmt("Pouca variação de luz em %s (%.0f pontos): a lanterna atingiu esse olho? A sala estava " +
+                "em penumbra?", e, hi - lo)
+    }
+    // um lado só conta como estimulado se a luz dele subiu bem mais que a do outro
+    val stim = EYES.associateWith { x -> EYES.mapNotNull { e -> ex[e]?.get("luz_$x")?.estimulo }.maxOrNull() }
+    for (x in EYES) {
+        val s = stim[x]
+        if (s == null || s < DPAR_MIN_LUZ)
+            avisos += "Lanterna em $x não detectada (a luz de $x quase não subiu acima da do outro olho)."
+    }
+    val dif = LinkedHashMap<String, Double>()
+    if (EYES.all { (stim[it] ?: -1.0) >= DPAR_MIN_LUZ }) {
+        for (e in EYES) {
+            val a = ex[e]?.get("luz_OD"); val b = ex[e]?.get("luz_OE")
+            if (a != null && b != null) dif[e] = a.mm - b.mm
+        }
+        val sOD = stim.getValue("OD")!!; val sOE = stim.getValue("OE")!!
+        if (abs(sOD - sOE) > DPAR_DIF_LUZ)
+            avisos += fmt("O estímulo foi diferente nos dois lados (OD +%.0f, OE +%.0f pontos): mantenha a mesma " +
+                "distância e o mesmo ângulo.", sOD, sOE)
+    }
+    val diff = if (dif.isNotEmpty()) dif.values.average() else null
+    var lado: String? = null
+    val texto = when {
+        diff == null -> "Sem medidas suficientes com a lanterna em cada olho."
+        abs(diff) >= DPAR_LIMIAR_MM -> {
+            val L = if (diff > 0) "OD" else "OE"
+            lado = L
+            fmt("Pupilas %.1f mm maiores com a luz em %s: resposta mais fraca ao estimular %s — compatível com " +
+                "DPAR em %s.", abs(diff), L, L, L)
+        }
+        else -> fmt("Diferença de %.1f mm entre luz em OD e em OE (abaixo de %s mm): sem assimetria relevante.",
+            abs(diff), DPAR_LIMIAR_MM.toString())
+    }
+    return DparSummary(olhos, avisos, dif, diff, lado, texto)
 }

@@ -32,7 +32,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sin
@@ -251,8 +250,11 @@ class PhoneSource(private val ctx: Context, private val back: Boolean) : FrameSo
 // ── olho sintético (modo simulação) ───────────────────────────────────
 
 /** Imita uma câmera com um olho sintético. `target` é ajustado pela tela de
- *  motilidade; null = sacadas aleatórias. O movimento é conjugado. A pupila
- *  dilata e contrai devagar. `scene` (câmera extra) desenha um rosto. */
+ *  motilidade; null = sacadas aleatórias. O movimento é conjugado. Uma
+ *  "lanterna" alterna em ciclos de 9 s (escuro, câmera par, câmera ímpar): o
+ *  olho iluminado fica mais claro e as DUAS pupilas contraem, menos quando a
+ *  luz está no olho da câmera par (simula DPAR nesse olho). `scene` (câmera
+ *  extra) desenha um rosto. */
 class SimSource(private val index: Int, private val scene: Boolean) : FrameSource {
     companion object {
         @Volatile var target: Pair<Double, Double>? = null
@@ -283,6 +285,7 @@ class SimSource(private val index: Int, private val scene: Boolean) : FrameSourc
         var gx = 0.0
         var gy = 0.0
         var k = 0
+        var prS = 22.0
         while (running) {
             var now = monotonic()
             if (tNext > now) Thread.sleep(((tNext - now) * 1000).toLong().coerceAtLeast(0))
@@ -318,13 +321,17 @@ class SimSource(private val index: Int, private val scene: Boolean) : FrameSourc
                 val eye = Mat(h, w, CvType.CV_8UC3, gray(200))
                 val ix = w / 2.0 + gx * 60 * s
                 val iy = h / 2.0 + gy * 34 * s
-                val pr = 15 * s * (1 + 0.45 * sin(2 * PI * now / 7.0))
+                val lit = listOf(-1, 0, 1)[((now / 3.0).toLong() % 3).toInt()]   // -1 = escuro
+                val drive = when (lit) { 0 -> 0.55; 1 -> 1.0; else -> 0.0 }      // câmera par: resposta menor (DPAR)
+                prS += (22.0 * (1 - 0.5 * drive) - prS) * (1.0 - exp(-dt / 0.45))
+                val pr = prS * s
                 Imgproc.circle(eye, Point(ix, iy), (54 * s).toInt(), gray(92), -1, Imgproc.LINE_AA)
                 Imgproc.circle(eye, Point(ix, iy), pr.toInt(), gray(28), -1, Imgproc.LINE_AA)
                 Imgproc.circle(eye, Point(ix + 9 * s, iy - 9 * s), max(2, (4 * s).toInt()), gray(250), -1, Imgproc.LINE_AA)
                 img = Mat(h, w, CvType.CV_8UC3, gray(62))
                 eye.copyTo(img, mask)
                 eye.release()
+                img.convertTo(img, -1, if (lit == index % 2) 1.25 else 0.8, 0.0)
             }
             Core.add(img, noise[k % noise.size], img)
             k++

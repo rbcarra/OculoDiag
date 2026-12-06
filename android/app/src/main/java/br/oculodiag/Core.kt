@@ -18,7 +18,7 @@ import kotlin.math.roundToLong
  * Toda imagem é mostrada e salva na VISTA DO EXAMINADOR: OD à esquerda.
  */
 
-const val VERSION = "1.3.1-android"
+const val VERSION = "1.4-android"
 
 val EYES = listOf("OD", "OE")
 const val EXTRA = "EXT"               // câmera extra opcional (rosto, cena...), só gravada

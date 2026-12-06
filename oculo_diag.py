@@ -62,7 +62,7 @@ try:
 except ImportError:  # permite usar/testar o núcleo sem interface
     tk = None
 
-VERSION = "1.3"
+VERSION = "1.4"
 CONFIG_PATH = Path.home() / ".oculodiag.json"
 
 EYES = ("OD", "OE")
@@ -339,7 +339,9 @@ class SimCapture:
     """Imita cv2.VideoCapture com um olho sintético (modo --simular).
     `target` é ajustado pela tela de motilidade; None = sacadas aleatórias.
     O movimento é conjugado: as duas câmeras simuladas seguem o mesmo alvo.
-    A pupila dilata e contrai devagar (para testar a tela Pupila).
+    Uma "lanterna" alterna em ciclos de 9 s (escuro, câmera par, câmera
+    ímpar): o olho iluminado fica mais claro e as DUAS pupilas contraem,
+    menos quando a luz está no olho da câmera par (simula DPAR nesse olho).
     `scene=True` (câmera extra) desenha um rosto em vez de um olho."""
     target = None
     _goal = (0.0, 0.0)
@@ -362,6 +364,12 @@ class SimCapture:
         cv2.ellipse(mask, (w // 2, h // 2), (int(125 * s), int(68 * s)), 0, 0, 360, 255, -1, cv2.LINE_AA)
         self.mask = cv2.merge([mask] * 3).astype(np.float32) / 255.0
         self.rng = rng
+        self.pr = 22.0
+
+    @staticmethod
+    def lit(now: float) -> int | None:
+        """Paridade da câmera sob a lanterna simulada (None = escuro)."""
+        return (None, 0, 1)[int(now / 3.0) % 3]
 
     def isOpened(self):
         return True
@@ -400,11 +408,16 @@ class SimCapture:
         else:
             eye = np.full((h, w, 3), 200, np.uint8)
             ix, iy = int(w / 2 + self.gx * 60 * s), int(h / 2 + self.gy * 34 * s)
-            pr = 15 * s * (1 + 0.45 * math.sin(2 * math.pi * now / 7.0))
+            lit = SimCapture.lit(now)
+            drive = {None: 0.0, 0: 0.55, 1: 1.0}[lit]             # câmera par: resposta menor (DPAR)
+            self.pr += (22.0 * (1 - 0.5 * drive) - self.pr) * (1.0 - math.exp(-dt / 0.45))
+            pr = self.pr * s
             cv2.circle(eye, (ix, iy), int(54 * s), (92, 92, 92), -1, cv2.LINE_AA)
             cv2.circle(eye, (ix, iy), int(pr), (28, 28, 28), -1, cv2.LINE_AA)
             cv2.circle(eye, (ix + int(9 * s), iy - int(9 * s)), max(2, int(4 * s)), (250, 250, 250), -1, cv2.LINE_AA)
-            img = (eye * self.mask + self.skin * (1 - self.mask)).astype(np.uint8)
+            img = eye * self.mask + self.skin * (1 - self.mask)
+            gain = 1.25 if lit == self.index % 2 else 0.8
+            img = np.clip(img * gain, 0, 255).astype(np.uint8)
         img = cv2.add(img, self.noise[self.k % len(self.noise)])
         self.k += 1
         cv2.putText(img, f"SIM #{self.index}", (int(8 * s), int(22 * s)), cv2.FONT_HERSHEY_SIMPLEX,
@@ -840,16 +853,101 @@ def _has_glint(g, x, y, r, base) -> bool:
     return bool(bright.any()) and bright.mean() < 0.05
 
 
+LIMBUS_SECTOR_DEG = 35.0    # meia abertura dos setores horizontais (3 e 9 h)
+LIMBUS_STEP_DEG = 2.5
+
+
+def _circle_lsq(pts):
+    """Círculo de mínimos quadrados (Kåsa) pelos pontos."""
+    x, y = pts[:, 0].astype(np.float64), pts[:, 1].astype(np.float64)
+    a = np.stack([2 * x, 2 * y, np.ones_like(x)], 1)
+    cx, cy, c = np.linalg.lstsq(a, x * x + y * y, rcond=None)[0]
+    return float(cx), float(cy), float(math.sqrt(max(1e-9, c + cx * cx + cy * cy)))
+
+
+def _limbus_fit(g, cx, cy, r_ref, r_min=None):
+    """Borda da íris (limbo) medida só nos setores HORIZONTAIS, onde pálpebra,
+    cílios e sobrancelha não cobrem a íris -- é também onde se define o
+    diâmetro horizontal (HVID) de 11,7 mm. Em cada raio a partir de (cx, cy),
+    a borda escuro->claro (íris->esclera) mais forte; círculo por RANSAC
+    (amostras com os dois lados) e refinado nos inliers. `r_min` (além da
+    borda da pupila) evita confundir a pupila dilatada com o limbo.
+    Devolve (cx, cy, r) ou None se os dois lados não forem achados."""
+    h, w = g.shape[:2]
+    r0, r1 = max(r_ref * 0.70, r_min or 0.0), r_ref * 1.35
+    rs = np.arange(int(r0), int(r1) + 1, dtype=np.float32)
+    if len(rs) < 6:
+        return None
+    half = np.arange(-LIMBUS_SECTOR_DEG, LIMBUS_SECTOR_DEG + 1e-6, LIMBUS_STEP_DEG)
+    angs = np.deg2rad(np.r_[half, 180.0 + half])
+    side = np.r_[np.zeros(len(half), int), np.ones(len(half), int)]       # 0 = direita da imagem, 1 = esquerda
+    xs = (cx + np.outer(np.cos(angs), rs)).astype(np.float32)
+    ys = (cy + np.outer(np.sin(angs), rs)).astype(np.float32)
+    inside = (xs.min(1) >= 1) & (xs.max(1) <= w - 2) & (ys.min(1) >= 1) & (ys.max(1) <= h - 2)
+    # só a região dos raios (mais rápido que a imagem inteira)
+    m = int(r1) + 8
+    x0, y0 = max(0, int(cx) - m), max(0, int(cy - r1 * 0.6) - 8)
+    x1, y1 = min(w, int(cx) + m + 1), min(h, int(cy + r1 * 0.6) + 9)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    blur = cv2.GaussianBlur(g[y0:y1, x0:x1], (0, 0), max(1.0, r_ref * 0.035)).astype(np.float32)
+    prof = cv2.remap(blur, xs - x0, ys - y0, cv2.INTER_LINEAR)
+    d = prof[:, 3:] - prof[:, :-3]
+    k = d.argmax(1)
+    strength = d.max(1)
+    ok = inside & (strength > 0)
+    if ok.sum() < 10:
+        return None
+    ok &= strength > max(4.0, 0.4 * float(np.median(strength[ok])))
+    if (ok & (side == 0)).sum() < 4 or (ok & (side == 1)).sum() < 4:
+        return None
+    rr = rs[k] + 1.5
+    pts = np.stack([cx + np.cos(angs) * rr, cy + np.sin(angs) * rr], 1)[ok]
+    sd = side[ok]
+    i0, i1 = np.where(sd == 0)[0], np.where(sd == 1)[0]
+    # RANSAC vetorizado: 80 círculos, cada um com 2 pontos de um lado e 1 do outro
+    rng = np.random.default_rng(1)
+    n = 40
+    tri = np.concatenate([np.stack([rng.choice(i0, n), rng.choice(i0, n), rng.choice(i1, n)], 1),
+                          np.stack([rng.choice(i1, n), rng.choice(i1, n), rng.choice(i0, n)], 1)])
+    tri = tri[tri[:, 0] != tri[:, 1]]
+    (x1, y1), (x2, y2), (x3, y3) = [(pts[tri[:, k], 0], pts[tri[:, k], 1]) for k in range(3)]
+    dd = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    keep = np.abs(dd) > 1e-6
+    dd = np.where(keep, dd, 1.0)
+    q1, q2, q3 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2, x3 * x3 + y3 * y3
+    ux = (q1 * (y2 - y3) + q2 * (y3 - y1) + q3 * (y1 - y2)) / dd
+    uy = (q1 * (x3 - x2) + q2 * (x1 - x3) + q3 * (x2 - x1)) / dd
+    ur = np.hypot(x1 - ux, y1 - uy)
+    keep &= (ur >= r0) & (ur <= r1)
+    tol = max(1.5, r_ref * 0.03)
+    inl = np.abs(np.hypot(pts[None, :, 0] - ux[:, None], pts[None, :, 1] - uy[:, None]) - ur[:, None]) <= tol
+    n_in = inl.sum(1)
+    sides_ok = (inl[:, sd == 0].sum(1) >= 3) & (inl[:, sd == 1].sum(1) >= 3)
+    score = np.where(keep & sides_ok, n_in, -1)
+    k = int(score.argmax()) if len(score) else 0
+    best, best_n = (inl[k], int(score[k])) if len(score) and score[k] > 0 else (None, 0)
+    if best is None or best_n < 12:
+        return None
+    fx, fy, fr = _circle_lsq(pts[best])
+    if not (r0 <= fr <= r1) or math.hypot(fx - cx, fy - cy) > 0.35 * r_ref:
+        return None
+    return fx, fy, fr
+
+
 class PupilTracker:
     """Acha íris e pupila quadro a quadro (um por olho, guarda estado).
 
-    1. Íris: círculo de Hough só na faixa de tamanho esperada, mais escuro
-       que a volta e com o reflexo dos LEDs dentro.
+    1. Íris (localização): círculo de Hough só na faixa de tamanho
+       esperada, mais escuro que a volta e com o reflexo dos LEDs dentro.
     2. Pupila: 'starburst' a partir de alguns pontos de partida dentro da
        íris; em cada raio, a borda escuro->claro mais forte na faixa
        possível; elipse nas bordas coerentes. Reflexos são apagados antes.
-    O raio da íris não muda: a mediana das medidas serve para estreitar a
-    busca e é a régua da pupila (mm = razão × 11,7 mm)."""
+    3. Íris (medida): limbo só nos setores horizontais (_limbus_fit), a
+       partir do centro da pupila; se o centro mudou, a pupila é refeita.
+       Pupila fora do centro da íris (> 0,3 raio) = medida descartada.
+    O raio da íris não muda: a mediana das medidas do limbo serve para
+    estreitar a busca e é a régua da pupila (mm = razão × 11,7 mm)."""
 
     def __init__(self, iris_r_px: float = IRIS_R_PX):
         self.r_prior = float(iris_r_px)
@@ -973,7 +1071,6 @@ class PupilTracker:
     def update(self, img: np.ndarray) -> PupilReading | None:
         g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         iris = self._find_iris(g)
-        hough = iris is not None
         if iris is None and self.prev is not None and self.miss < 10:
             a = _disk_mean(g, self.prev[0], self.prev[1], 0, self.prev[2] * 0.85)
             if a is not None and _has_glint(g, *self.prev, a[0]):
@@ -981,15 +1078,38 @@ class PupilTracker:
         if iris is None:
             self.miss += 1
             return None
-        p = self._find_pupil(g, (iris[0], iris[1], self.r_iris if self.learned else iris[2]))
+        # O Hough só LOCALIZA: o círculo inteiro é puxado para cima pelos
+        # cílios e pela dobra da pálpebra. Centro e raio vêm do limbo medido
+        # nos lados (3 e 9 h), a partir do centro da pupila e além da borda
+        # dela; só essas medidas ensinam o raio da íris.
+        r_ref = self.r_iris if self.learned else iris[2]
+        p = self._find_pupil(g, (iris[0], iris[1], r_ref))
+        if p is not None and p[4] >= PUPIL_MIN_CONF:
+            limb = _limbus_fit(g, p[0], p[1], r_ref, r_min=1.15 * p[2] + 2)
+        else:
+            limb = _limbus_fit(g, iris[0], iris[1], r_ref)
+        if limb is not None and self.learned and not (0.88 * r_ref <= limb[2] <= 1.12 * r_ref):
+            limb = None
+        if limb is not None:
+            ir = self.r_iris if self.learned else limb[2]
+            if p is None or math.hypot(p[0] - limb[0], p[1] - limb[1]) > 0.15 * ir:
+                p = self._find_pupil(g, (limb[0], limb[1], ir))   # a íris mudou de lugar: procura de novo
+            iris = limb
+        else:
+            ir = r_ref
         if p is None or p[4] < PUPIL_MIN_CONF:
             self.miss += 1
             return None
+        # pupila e íris são quase concêntricas; um centro da íris fora do lugar
+        # (pálpebra, sobrancelha) faz a "pupila" virar a própria íris
+        if limb is not None and math.hypot(p[0] - iris[0], p[1] - iris[1]) > 0.3 * ir:
+            self.miss += 1
+            return None
         self.miss = 0
-        self.prev = iris
-        if hough:
-            self.iris_r.append(iris[2])
-        ir = self.r_iris if self.learned else iris[2]
+        self.prev = (iris[0], iris[1], ir)
+        if limb is not None:
+            self.iris_r.append(limb[2])
+            ir = self.r_iris if self.learned else limb[2]
         ratio = p[2] / ir
         return PupilReading(p[0], p[1], p[2], p[3], (iris[0], iris[1], ir), ratio, ratio * HVID_MM, p[4])
 
@@ -1868,76 +1988,150 @@ def save_motility_exam(folder: Path, captures: dict, info: dict) -> dict:
 #  Página de resultado da pupila
 # ════════════════════════════════════════════════════════════════════════
 
-PUPIL_EXTREMES = (("max", "Maior pupila", "menos luz · midríase"), ("min", "Menor pupila", "mais luz · miose"))
+PUPIL_KINDS = {
+    "luz": (("max", "Maior pupila", "menos luz · midríase"), ("min", "Menor pupila", "mais luz · miose")),
+    "dpar": (("luz_OD", "Luz em OD", "lanterna no olho direito"), ("luz_OE", "Luz em OE", "lanterna no olho esquerdo"),
+             ("escuro", "Menor luz", "penumbra")),
+}
+KIND_FILES = {"max": "maior", "min": "menor", "luz_OD": "luz_em_OD", "luz_OE": "luz_em_OE", "escuro": "menor_luz"}
+PUPIL_TITLES = {"luz": "Pupila · resposta à luz", "dpar": "DPAR · defeito pupilar aferente relativo"}
 EYE_RGB = {"OD": (37, 99, 235), "OE": (234, 88, 12)}
+REJECT_RGB = (220, 38, 38)
 
 
-def _pupil_chart(d: ImageDraw.ImageDraw, box: tuple, series: dict, extremes: dict, fonts: tuple):
-    """Diâmetro (mm) × tempo, um traço por olho, com os extremos marcados."""
+def _tint(rgb, k=0.55):
+    """Cor clareada (mistura com branco): linhas de luz."""
+    return tuple(int(c + (255 - c) * k) for c in rgb)
+
+
+def _pupil_chart(d: ImageDraw.ImageDraw, box: tuple, snap: dict, fonts: tuple):
+    """Diâmetro (mm) × tempo, um traço por olho (só medidas válidas), as
+    descartadas como pontos vermelhos, os extremos marcados; no DPAR, a luz
+    de cada câmera (escala à direita, %)."""
     x0, y0, x1, y1 = box
     f_s, f_tag = fonts
     muted, grid = (107, 114, 128), (226, 230, 236)
-    vals = [v[1] for e in EYES for v in series.get(e, [])]
-    ts = [v[0] for e in EYES for v in series.get(e, [])]
+    series, light, mode = snap["series"], snap.get("light", {}), snap.get("mode", "luz")
+    kinds = [k for k, _, _ in PUPIL_KINDS[mode]]
+    good = {e: [p for p in series.get(e, []) if p[6]] for e in EYES}
+    vals = [p[1] for e in EYES for p in good[e]]
+    ts = [p[0] for e in EYES for p in series.get(e, [])] + [t for e in EYES for t, _ in light.get(e, [])]
     if not vals:
         d.text((x0, (y0 + y1) / 2), "sem medidas", font=f_s, fill=muted)
         return
     lo, hi = math.floor(min(vals) - 0.3), math.ceil(max(vals) + 0.3)
     T = max(1.0, max(ts))
-    px0, py0, px1, py1 = x0 + 46, y0 + 8, x1 - 10, y1 - 28
+    with_light = mode == "dpar"
+    px0, py0, px1, py1 = x0 + 46, y0 + 8, x1 - (44 if with_light else 10), y1 - 28
     X = lambda t: px0 + (px1 - px0) * t / T
-    Y = lambda v: py1 - (py1 - py0) * (v - lo) / max(1e-6, hi - lo)
+    Y = lambda v: py1 - (py1 - py0) * (min(hi, max(lo, v)) - lo) / max(1e-6, hi - lo)
+    YL = lambda v: py1 - (py1 - py0) * v / 100.0
     step = 1 if hi - lo <= 8 else 2
     for v in range(int(lo), int(hi) + 1, step):
         d.line((px0, Y(v), px1, Y(v)), fill=grid, width=1)
         d.text((x0, Y(v) - 8), f"{v} mm", font=f_s, fill=muted)
+    if with_light:
+        for v in (0, 50, 100):
+            d.text((px1 + 6, YL(v) - 8), f"{v}%", font=f_s, fill=muted)
     tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if T / s <= 12)
     for k in range(0, int(T) + 1, tstep):
         d.line((X(k), py1, X(k), py1 + 4), fill=muted)
         d.text((X(k) - 8, py1 + 8), f"{k} s", font=f_s, fill=muted)
-    for e in EYES:
-        pts = series.get(e, [])
+
+    def poly(pts, col, width, gap):
         seg = []
-        for i, (t, mm) in enumerate((p[0], p[1]) for p in pts):
-            if seg and t - pts[i - 1][0] > 0.5:       # falha de medida (piscada): quebra a linha
+        for i, (t, v) in enumerate(pts):
+            if seg and t - pts[i - 1][0] > gap:       # falha de medida (piscada): quebra a linha
                 if len(seg) > 1:
-                    d.line(seg, fill=EYE_RGB[e], width=2)
+                    d.line(seg, fill=col, width=width)
                 seg = []
-            seg.append((X(t), Y(mm)))
+            seg.append((X(t), v))
         if len(seg) > 1:
-            d.line(seg, fill=EYE_RGB[e], width=2)
-        for kind, _, _ in PUPIL_EXTREMES:
-            ex = extremes.get(e, {}).get(kind)
+            d.line(seg, fill=col, width=width)
+
+    if with_light:
+        for e in EYES:
+            poly([(t, YL(v)) for t, v in light.get(e, [])], _tint(EYE_RGB[e]), 2, 0.5)
+    for e in EYES:
+        for p in series.get(e, []):
+            if not p[6]:
+                cx, cy = X(p[0]), Y(p[1])
+                d.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=REJECT_RGB)
+        poly([(p[0], Y(p[1])) for p in good[e]], EYE_RGB[e], 2, 0.5)
+        for kind in kinds:
+            ex = snap["extremes"].get(e, {}).get(kind)
             if ex:
                 cx, cy = X(ex["t"]), Y(ex["mm"])
                 d.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline=EYE_RGB[e], width=2, fill="white")
-    lx = px1 - 150
-    for k, e in enumerate(EYES):
-        d.line((lx + k * 75, py0 + 8, lx + k * 75 + 22, py0 + 8), fill=EYE_RGB[e], width=3)
-        d.text((lx + k * 75 + 28, py0), e, font=f_tag, fill=(17, 24, 39))
+    items = [(e, EYE_RGB[e], "line") for e in EYES]
+    if with_light:
+        items += [(f"luz {e}", _tint(EYE_RGB[e]), "line") for e in EYES]
+    items.append(("descartada", REJECT_RGB, "dot"))
+    lx = px1
+    for label, col, kind in reversed(items):
+        lx -= d.textlength(label, font=f_tag) + 46
+        if kind == "line":
+            d.line((lx, py0 + 8, lx + 22, py0 + 8), fill=col, width=3)
+        else:
+            d.ellipse((lx + 8, py0 + 5, lx + 14, py0 + 11), fill=col)
+        d.text((lx + 28, py0), label, font=f_tag, fill=(17, 24, 39))
+
+
+def _kind_sub(mode, sub, r, eye):
+    """Linha de baixo do título de cada foto (no DPAR: a luz nos dois olhos)."""
+    if mode != "dpar" or r is None or not r.get("luzes"):
+        return sub
+    return "luz " + " · ".join(f"{x} {r['luzes'][x]:.0f}%" for x in EYES)
 
 
 def compose_pupil_report(exam: dict, info: dict) -> Image.Image:
+    mode = exam.get("mode", "luz")
+    kinds = PUPIL_KINDS[mode]
+    nk = len(kinds)
+    summary = dpar_summary(exam) if mode == "dpar" else None
     sample = next((x["frame"].img for e in EYES for x in exam["extremes"].get(e, {}).values() if x), None)
     ar = (sample.shape[1] / sample.shape[0]) if sample is not None else 4 / 3
-    ih = 230 if ar < 1.1 else 190
+    ih = (230 if ar < 1.1 else 190) if nk == 2 else (190 if ar < 1.1 else 150)
     iw = int(round(ih * ar))
     margin, pad, gap, gx = 44, 18, 10, 24
-    card_w = 2 * iw + gap + 2 * pad
+    card_w = nk * iw + (nk - 1) * gap + 2 * pad
     W = max(2 * margin + 2 * card_w + gx, 1100)
     card_w = (W - 2 * margin - gx) // 2
-    header_h, card_h, chart_h, footer_h = 132, pad + 34 + ih + 84 + 54 + pad, 300, 54
-    H = header_h + card_h + 24 + chart_h + footer_h + margin // 2
-
     ink, muted, card = (17, 24, 39), (107, 114, 128), (243, 245, 248)
-    im = Image.new("RGB", (W, H), "white")
-    d = ImageDraw.Draw(im)
     f_title, f_h, f_b, f_s, f_tag = load_font(30, True), load_font(18, True), load_font(15), load_font(13), load_font(12, True)
     f_big = load_font(26, True)
+    sum_h, head_lines, body_lines = 0, [], []
+    if summary:
+        dd = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+        tw = W - 2 * margin - 2 * pad
+        head_lines = _wrap(dd, "Resultado: " + summary["texto"], f_h, tw)
+        if summary["dif_por_olho"]:
+            parts = []
+            for e in EYES:
+                a_, b_ = exam["extremes"][e].get("luz_OD"), exam["extremes"][e].get("luz_OE")
+                if a_ and b_:
+                    parts.append(f"pupila {e}: {a_['mm']:.1f} mm com luz em OD, {b_['mm']:.1f} mm com luz em OE")
+            txt = ("Com a lanterna em OD vs. em OE — " + "; ".join(parts) + ". Indício para apoiar o exame "
+                   "clínico; não substitui o teste da lanterna alternada observado pelo examinador.")
+        else:
+            txt = "Ilumine cada olho por ~3 s e alterne rapidamente, 3–4 vezes, em penumbra."
+        body_lines = [(ln, muted) for ln in _wrap(dd, txt, f_s, tw)]
+        for a in summary["avisos"]:
+            body_lines += [(ln, (180, 83, 9)) for ln in _wrap(dd, "⚠ " + a, f_s, tw)]
+        sum_h = 24 + 2 * pad + 26 * len(head_lines) + 4 + 20 * len(body_lines)
+    header_h, card_h, chart_h, footer_h = 132, pad + 34 + ih + 84 + 54 + pad + (22 if nk == 3 else 0), 300, 54
+    H = header_h + card_h + sum_h + 24 + chart_h + footer_h + margin // 2
 
-    d.text((margin, 34), "Pupila · resposta à luz", font=f_title, fill=ink)
-    d.text((margin, 78), "Vista do examinador: OD à esquerda, OE à direita · diâmetro relativo à íris "
-                         f"(mm estimado com íris de {HVID_MM} mm)", font=f_s, fill=muted)
+    im = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(im)
+
+    d.text((margin, 34), PUPIL_TITLES[mode], font=f_title, fill=ink)
+    sub = ("Vista do examinador: OD à esquerda, OE à direita · diâmetro relativo à íris "
+           f"(mm estimado com íris de {HVID_MM} mm)")
+    if mode == "dpar":
+        sub = ("Teste da lanterna alternada em penumbra · OD à esquerda · mm estimado com íris de "
+               f"{HVID_MM} mm · luz = brilho relativo da imagem de cada câmera")
+    d.text((margin, 78), sub, font=f_s, fill=muted)
     right = [f"Paciente: {info.get('paciente') or '—'}", info.get("data", "")]
     for k, line in enumerate(right):
         tw = d.textlength(line, font=f_h if k == 0 else f_b)
@@ -1949,8 +2143,8 @@ def compose_pupil_report(exam: dict, info: dict) -> Image.Image:
         d.rounded_rectangle((x, y, x + card_w, y + card_h), radius=14, fill=card)
         d.text((x + pad, y + pad - 2), f"{e} · {EYE_NAMES[e]}", font=f_h, fill=EYE_RGB[e])
         ex = exam["extremes"].get(e, {})
-        tw_ = (card_w - 2 * pad - gap) // 2
-        for k, (kind, title, sub) in enumerate(PUPIL_EXTREMES):
+        tw_ = (card_w - 2 * pad - (nk - 1) * gap) // nk
+        for k, (kind, title, sub) in enumerate(kinds):
             ex_, ey_ = x + pad + k * (tw_ + gap), y + pad + 34
             r = ex.get(kind)
             if r is None:
@@ -1961,30 +2155,54 @@ def compose_pupil_report(exam: dict, info: dict) -> Image.Image:
                 im.paste(_fit(draw_pupil(r["frame"].img.copy(), r["reading"], label=False), tw_, ih), (ex_, ey_))
             ty = ey_ + ih + 8
             d.text((ex_, ty), title, font=f_b, fill=ink)
-            d.text((ex_, ty + 20), sub, font=f_s, fill=muted)
+            d.text((ex_, ty + 20), _kind_sub(mode, sub, r, e), font=f_s, fill=muted)
             if r is not None:
                 d.text((ex_, ty + 40), f"{r['mm']:.1f} mm", font=f_big, fill=ink)
-                d.text((ex_ + d.textlength(f"{r['mm']:.1f} mm", font=f_big) + 10, ty + 50),
-                       f"P/I {r['ratio']:.2f} · aos {r['t']:.1f} s", font=f_s, fill=muted)
-        mx, mn = ex.get("max"), ex.get("min")
-        if mx and mn:
-            amp = mx["mm"] - mn["mm"]
-            line = f"Amplitude {amp:.1f} mm  ·  constrição {100 * amp / mx['mm']:.0f}% do maior diâmetro"
+                pi = f"P/I {r['ratio']:.2f} · aos {r['t']:.1f} s"
+                if nk == 3:
+                    d.text((ex_, ty + 74), pi, font=f_s, fill=muted)
+                else:
+                    d.text((ex_ + d.textlength(f"{r['mm']:.1f} mm", font=f_big) + 10, ty + 50), pi, font=f_s,
+                           fill=muted)
+        k0, k1 = kinds[0][0], kinds[1][0]
+        if mode == "dpar":
+            o = summary["olhos"][e]
+            pc = lambda v: "--" if v is None else f"{v:.0f}%"
+            line = f"Constrição direta {pc(o['direta_pct'])} · consensual {pc(o['consensual_pct'])}"
+            if o["luz_min"] is not None:
+                line += f"  ·  luz {o['luz_min']:.0f}–{o['luz_max']:.0f}%"
         else:
-            line = "Amplitude: sem medidas suficientes"
+            mx, mn = ex.get(k0), ex.get(k1)
+            if mx and mn:
+                amp = mx["mm"] - mn["mm"]
+                line = f"Amplitude {amp:.1f} mm  ·  constrição {100 * amp / mx['mm']:.0f}% do maior diâmetro"
+            else:
+                line = "Amplitude: sem medidas suficientes"
         d.text((x + pad, y + card_h - pad - 22), line, font=f_b, fill=ink)
 
     cy = header_h + card_h + 24
+    if summary:
+        d.rounded_rectangle((margin, cy, W - margin, cy + sum_h - 24), radius=14, fill=card)
+        col = (185, 28, 28) if summary["lado"] else ink
+        yy = cy + pad - 2
+        for ln in head_lines:
+            d.text((margin + pad, yy), ln, font=f_h, fill=col)
+            yy += 26
+        yy += 4
+        for ln, c_ in body_lines:
+            d.text((margin + pad, yy), ln, font=f_s, fill=c_)
+            yy += 20
+        cy += sum_h
     d.rounded_rectangle((margin, cy, W - margin, cy + chart_h), radius=14, fill=card)
-    d.text((margin + pad, cy + pad - 2), "Diâmetro ao longo da avaliação", font=f_h, fill=ink)
-    _pupil_chart(d, (margin + pad, cy + 50, W - margin - pad, cy + chart_h - 8), exam["series"],
-                 exam["extremes"], (f_s, f_tag))
+    d.text((margin + pad, cy + pad - 2), "Diâmetro e luz ao longo do exame" if mode == "dpar"
+           else "Diâmetro ao longo da avaliação", font=f_h, fill=ink)
+    _pupil_chart(d, (margin + pad, cy + 50, W - margin - pad, cy + chart_h - 8), exam, (f_s, f_tag))
 
     tech = "  ·  ".join(info.get("tecnico", []))
     d.text((margin, H - footer_h + 8), tech, font=f_s, fill=muted)
     d.text((margin, H - footer_h + 28),
            f"OculoDiag {VERSION} · gerado em {datetime.now():%d/%m/%Y %H:%M} · medidas quadro a quadro em "
-           f"pupila.csv · fotos originais em imagens/", font=f_s, fill=muted)
+           f"pupila.csv (válidas e descartadas) · luz em luz.csv · fotos originais em imagens/", font=f_s, fill=muted)
     return im
 
 
@@ -1992,17 +2210,24 @@ def save_pupil_exam(folder: Path, exam: dict, info: dict) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     imgdir = folder / "imagens"
     imgdir.mkdir(exist_ok=True)
-    meta = {"programa": f"OculoDiag {VERSION}", "paciente": info.get("paciente"), "data": info.get("data"),
+    mode = exam.get("mode", "luz")
+    meta = {"programa": f"OculoDiag {VERSION}", "exame": "dpar" if mode == "dpar" else "pupila",
+            "paciente": info.get("paciente"), "data": info.get("data"),
             "duracao_s": round(exam["duracao"], 2), "vista": "examinador (OD à esquerda)",
-            "regua": f"mm = (diâmetro pupila / diâmetro íris) × {HVID_MM} mm", "olhos": {}}
+            "regua": f"mm = (diâmetro pupila / diâmetro íris) × {HVID_MM} mm",
+            "filtro": f"Hampel ±{HAMPEL_HALF_S} s sobre reta de Theil–Sen, {HAMPEL_K}×MAD (mín. {HAMPEL_MIN_MM} mm); "
+                      f"extremos pela "
+                      f"mediana dos válidos em {SMOOTH_S} s", "olhos": {}}
+    summary = dpar_summary(exam) if mode == "dpar" else None
     for e in EYES:
-        ent = {"quadros_medidos": len(exam["series"].get(e, []))}
-        for kind, title, sub in PUPIL_EXTREMES:
+        ser = exam["series"].get(e, [])
+        ent = {"quadros_medidos": len(ser), "quadros_descartados": sum(1 for p in ser if not p[6])}
+        for kind, title, sub in PUPIL_KINDS[mode]:
             r = exam["extremes"].get(e, {}).get(kind)
             if r is None:
                 ent[kind] = None
                 continue
-            name = "maior" if kind == "max" else "menor"
+            name = KIND_FILES[kind]
             raw, marked = f"imagens/{e}_{name}.png", f"imagens/{e}_{name}_marcada.png"
             cv2.imwrite(str(folder / raw), r["frame"].img)
             cv2.imwrite(str(folder / marked), draw_pupil(r["frame"].img.copy(), r["reading"]))
@@ -2011,15 +2236,39 @@ def save_pupil_exam(folder: Path, exam: dict, info: dict) -> dict:
                          "razao_pupila_iris": round(r["ratio"], 4), "pupila_diam_px": round(2 * rd.r, 2),
                          "iris_diam_px": round(2 * rd.iris[2], 2), "t_s": round(r["t"], 3),
                          "imagem": raw, "imagem_marcada": marked}
-        if ent.get("max") and ent.get("min"):
+            if mode == "dpar" and r.get("luzes"):
+                ent[kind]["luz_pct"] = {x: round(v, 1) for x, v in r["luzes"].items()}
+                if r.get("estimulo") is not None:
+                    ent[kind]["estimulo_pontos"] = round(r["estimulo"], 1)
+        if mode == "dpar":
+            o = summary["olhos"][e]
+            r1 = lambda v: None if v is None else round(v, 1)
+            ent["constricao_direta_pct"] = r1(o["direta_pct"])
+            ent["constricao_consensual_pct"] = r1(o["consensual_pct"])
+            ent["luz_min_pct"] = None if o["luz_min"] is None else round(o["luz_min"], 1)
+            ent["luz_max_pct"] = None if o["luz_max"] is None else round(o["luz_max"], 1)
+        elif ent.get("max") and ent.get("min"):
             ent["amplitude_mm"] = round(ent["max"]["mm_estimado"] - ent["min"]["mm_estimado"], 2)
         meta["olhos"][e] = ent
+    if summary:
+        meta["resultado"] = {
+            "texto": summary["texto"], "lado_suspeito": summary["lado"],
+            "diferenca_mm": None if summary["diferenca_mm"] is None else round(summary["diferenca_mm"], 2),
+            "comparacao": "pupila com luz em OD − com luz em OE, média dos dois olhos",
+            "diferenca_por_olho_mm": {k: round(v, 2) for k, v in summary["dif_por_olho"].items()},
+            "limiar_mm": DPAR_LIMIAR_MM, "avisos": summary["avisos"]}
     meta["cameras"] = info.get("cameras", {})
     with open(folder / "pupila.csv", "w", encoding="utf-8") as f:
-        f.write("olho,t_s,pupila_mm_estimado,razao_pupila_iris,pupila_diam_px,iris_diam_px,confianca\n")
+        f.write("olho,t_s,pupila_mm_estimado,razao_pupila_iris,pupila_diam_px,iris_diam_px,confianca,valida,luz_pct\n")
         for e in EYES:
-            for t, mm, ratio, dp, di, conf in exam["series"].get(e, []):
-                f.write(f"{e},{t:.3f},{mm:.2f},{ratio:.4f},{dp:.2f},{di:.2f},{conf:.2f}\n")
+            for t, mm, ratio, dp, di, conf, ok, lum in exam["series"].get(e, []):
+                f.write(f"{e},{t:.3f},{mm:.2f},{ratio:.4f},{dp:.2f},{di:.2f},{conf:.2f},{int(ok)},"
+                        f"{'' if lum is None else f'{lum:.1f}'}\n")
+    with open(folder / "luz.csv", "w", encoding="utf-8") as f:
+        f.write("olho,t_s,luz_pct\n")
+        for e in EYES:
+            for t, lum in exam.get("light", {}).get(e, []):
+                f.write(f"{e},{t:.3f},{lum:.1f}\n")
     report = compose_pupil_report(exam, info)
     report.save(folder / "resultado.png")
     report.save(folder / "resultado.pdf", resolution=150)
@@ -2027,21 +2276,68 @@ def save_pupil_exam(folder: Path, exam: dict, info: dict) -> dict:
     return {"png": folder / "resultado.png", "pdf": folder / "resultado.pdf", "pasta": folder}
 
 
-class PupilExam:
-    """Estado de uma avaliação de pupila: série de medidas e, por olho, o
-    maior e o menor diâmetro com a foto. Um extremo só é aceito pela
-    MEDIANA das últimas medidas (~0,2 s), não por um quadro isolado -- uma
-    medida errada solta não vira recorde. A foto guardada é a do quadro cuja
-    medida está mais perto dessa mediana. Chamado das threads dos monitores."""
+# Limpeza da série de medidas (vale para os dois exames). Uma medida só é
+# aceita se estiver perto da TENDÊNCIA dos vizinhos (±0,5 s; filtro de Hampel
+# sobre uma reta robusta de Theil–Sen, para não cortar a contração rápida
+# real): pupila não muda 4 mm num quadro, então um quadro em que a íris caiu na
+# pálpebra (e a "pupila" virou a íris) é descartado mesmo em rajadas. A
+# decisão sai com 0,5 s de atraso (precisa dos vizinhos dos dois lados).
+HAMPEL_HALF_S = 0.5
+HAMPEL_K = 3.0             # desvios (MAD) aceitos
+HAMPEL_MIN_MM = 0.3        # tolerância mínima, mm
+HAMPEL_MIN_N = 5           # amostras na janela para poder julgar
+HAMPEL_MAX_SPREAD_MM = 0.8  # janela espalhada demais em volta da reta (1,4826·MAD): nada nela é confiável
+PUPIL_MAX_SPEED = 8.0      # mm/s: inclinação máxima aceita para a reta (fisiológico: ~3–6 mm/s)
+# "Ilhas": trechos curtos separados do resto por saltos impossíveis (ou falhas)
+# e diferentes do entorno -- p. ex. meia piscada, a pupila "pula" de 4 para 2 mm
+# num quadro, fica 0,3 s e volta. A reta robusta aceitaria se forem maioria.
+JUMP_GAP_S = 0.25          # falha maior que isso separa trechos
+JUMP_MM, JUMP_SPEED = 0.4, 6.0   # salto entre quadros vizinhos > 0,4 mm + 6 mm/s·Δt
+ISLAND_S = 0.45            # trecho mais curto que isso pode ser ilha
+ISLAND_MM = 0.5            # ... se a mediana dele difere do entorno (±1 s) por mais que isso
+SMOOTH_S = 0.25            # extremos: mediana dos válidos dos últimos 0,25 s
+LIGHT_S = 0.3              # luz: média dos últimos 0,3 s
+DPAR_LIMIAR_MM = 0.3       # diferença entre os lados que o laudo destaca
+DPAR_MIN_LUZ = 8.0         # variação mínima de luz (pontos %) para considerar o lado estimulado
+DPAR_DIF_LUZ = 15.0        # luz máxima muito diferente entre os lados: avisa
 
-    WINDOW = 5
+
+def frame_light(img: np.ndarray) -> float:
+    """Luz relativa no olho: brilho médio da imagem da câmera, 0–100 %. A
+    câmera regula a exposição sozinha, então é uma medida RELATIVA (serve
+    para saber qual olho está sob a lanterna e quando)."""
+    return float(cv2.resize(img, (64, 48), interpolation=cv2.INTER_AREA).mean()) / 2.55
+
+
+class PupilExam:
+    """Estado de uma avaliação de pupila (modo "luz" ou "dpar"): série de
+    medidas, luz de cada câmera e, por olho, dois extremos com a foto.
+
+    Medidas com confiança baixa nem entram; as outras passam pelo filtro de
+    Hampel (acima) e só as válidas formam os extremos, pela mediana dos
+    últimos 0,25 s (a foto é a do quadro mais perto dessa mediana).
+
+    "luz":  maior e menor pupila.
+    "dpar": a pupila de CADA olho com a lanterna em OD, com a lanterna em OE
+            (a menor pupila enquanto aquele lado está perto do máximo de
+            estímulo) e com a menor luz no próprio olho (a maior pupila).
+            Estímulo de um lado = quanto a luz daquela câmera subiu acima do
+            próprio mínimo, menos o quanto a do outro olho subiu (luz da sala,
+            que chega aos dois, não conta). Chamado das threads dos monitores."""
+
     MIN_CONF = 0.5
 
-    def __init__(self):
+    def __init__(self, mode: str = "luz"):
+        self.mode = mode
+        self.kinds = tuple(k for k, _, _ in PUPIL_KINDS[mode])
         self.lock = threading.Lock()
-        self.series = {e: [] for e in EYES}      # (t, mm, razão, diam_px, iris_px, conf)
-        self.extremes = {e: {"max": None, "min": None} for e in EYES}
-        self.recent = {e: deque(maxlen=self.WINDOW) for e in EYES}
+        self.series = {e: [] for e in EYES}      # (t, mm, razão, diam_px, iris_px, conf, válida, luz)
+        self.light = {e: [] for e in EYES}       # (t, luz %) de todos os quadros
+        self.extremes = {e: {k: None for k in self.kinds} for e in EYES}
+        self._mm = {e: deque() for e in EYES}       # (t, mm) recentes: contexto do filtro
+        self._pending = {e: deque() for e in EYES}  # (t, fr, rd) à espera dos vizinhos
+        self._valid = {e: deque() for e in EYES}    # (t, fr, rd, luz) válidos recentes
+        self.lum_range = {e: [math.inf, -math.inf] for e in EYES}
         self.t0 = time.monotonic()
         self.t_end = None
         self.changed = 0                          # conta trocas de extremo (a tela redesenha)
@@ -2054,33 +2350,188 @@ class PupilExam:
         if self.t_end is not None:
             return
         t = fr.t - self.t0
+        lum = frame_light(fr.img)
         with self.lock:
-            rec = self.recent[eye]
-            if rd is None or rd.conf < self.MIN_CONF:
-                rec.clear()                       # piscada / perda: recomeça a janela
+            if self.t_end is not None:
                 return
-            self.series[eye].append((t, rd.mm, rd.ratio, 2 * rd.r, 2 * rd.iris[2], rd.conf))
-            rec.append((t, fr, rd))
-            if len(rec) < self.WINDOW:
+            self.light[eye].append((t, lum))
+            if rd is not None and rd.conf >= self.MIN_CONF:
+                self._mm[eye].append((t, rd.mm))
+                self._pending[eye].append((t, fr, rd))
+            self._advance(eye, t)
+
+    def _advance(self, eye, t_now, final=False):
+        pend = self._pending[eye]
+        # no fim não há vizinhos depois: os últimos usam a última janela inteira
+        last = self._mm[eye][-1][0] if final and self._mm[eye] else None
+        while pend and (final or pend[0][0] <= t_now - HAMPEL_HALF_S):
+            self._judge(eye, *pend.popleft(), last=last)
+        mm = self._mm[eye]
+        while mm and mm[0][0] < t_now - 2.5 * HAMPEL_HALF_S:
+            mm.popleft()
+
+    def _island(self, eye, t, hi) -> bool:
+        seq = [x for x in self._mm[eye] if t - 1.0 <= x[0] <= hi]
+        k = next((i for i, x in enumerate(seq) if x[0] == t), None)
+        if k is None:
+            return False
+        brk = lambda a, b: b[0] - a[0] > JUMP_GAP_S or abs(b[1] - a[1]) > JUMP_MM + JUMP_SPEED * (b[0] - a[0])
+        i0, i1 = k, k
+        while i0 > 0 and not brk(seq[i0 - 1], seq[i0]):
+            i0 -= 1
+        while i1 < len(seq) - 1 and not brk(seq[i1], seq[i1 + 1]):
+            i1 += 1
+        run = [m for _, m in seq[i0:i1 + 1]]
+        ctx = [m for _, m in seq[:i0] + seq[i1 + 1:]]
+        return (seq[i1][0] - seq[i0][0] < ISLAND_S and len(ctx) >= max(HAMPEL_MIN_N, len(run))
+                and abs(float(np.median(run)) - float(np.median(ctx))) > ISLAND_MM)
+
+    def _light_at(self, eye, t):
+        vals = []
+        for tl, v in reversed(self.light[eye]):
+            if tl > t:
+                continue
+            if tl < t - LIGHT_S:
+                break
+            vals.append(v)
+        return float(np.mean(vals)) if vals else None
+
+    def _judge(self, eye, t, fr, rd, last=None):
+        lo, hi = t - HAMPEL_HALF_S, t + HAMPEL_HALF_S
+        if last is not None and hi > last:
+            lo, hi = min(lo, last - 2 * HAMPEL_HALF_S), last
+        win = [(tm, m) for tm, m in self._mm[eye] if lo <= tm <= hi]
+        ok = False
+        if len(win) >= HAMPEL_MIN_N and not self._island(eye, t, hi):
+            tw = np.array([x[0] for x in win]) - t
+            w = np.array([x[1] for x in win])
+            # Theil–Sen: mediana das inclinações entre pares (robusta a rajadas)
+            i, j = np.triu_indices(len(tw), 1)
+            dt = tw[j] - tw[i]
+            sel = dt > 0.05
+            slope = float(np.median((w[j] - w[i])[sel] / dt[sel])) if sel.any() else 0.0
+            slope = max(-PUPIL_MAX_SPEED, min(PUPIL_MAX_SPEED, slope))
+            res = w - slope * tw
+            med = float(np.median(res))
+            mad = 1.4826 * float(np.median(np.abs(res - med)))
+            ok = mad <= HAMPEL_MAX_SPREAD_MM and abs(rd.mm - med) <= max(HAMPEL_MIN_MM, HAMPEL_K * mad)
+        lum = self._light_at(eye, t)
+        self.series[eye].append((t, rd.mm, rd.ratio, 2 * rd.r, 2 * rd.iris[2], rd.conf, ok, lum))
+        if not ok:
+            return
+        v = self._valid[eye]
+        v.append((t, fr, rd, lum))
+        while v and v[0][0] < t - SMOOTH_S:
+            v.popleft()
+        if len(v) < 3:
+            return
+        med = float(np.median([x[2].mm for x in v]))
+        near = min(v, key=lambda x: abs(x[2].mm - med))
+        self._update(eye, med, near, lum)
+
+    def _update(self, eye, mm, near, lum):
+        t_, fr_, rd_, _ = near
+        ex = self.extremes[eye]
+        rec = {"mm": mm, "ratio": mm / HVID_MM, "t": t_, "luz": lum}
+        if self.mode == "luz":
+            want = {k: cur is None or (mm > cur["mm"] if k == "max" else mm < cur["mm"]) for k, cur in ex.items()}
+        else:
+            lums = {x: self._light_at(x, t_) for x in EYES}
+            if any(v is None for v in lums.values()):
                 return
-            med = float(np.median([x[2].mm for x in rec]))
-            t_, fr_, rd_ = min(rec, key=lambda x: abs(x[2].mm - med))
-            for kind in ("max", "min"):
-                cur = self.extremes[eye][kind]
-                if cur is None or (med > cur["mm"] if kind == "max" else med < cur["mm"]):
-                    self.extremes[eye][kind] = {"mm": med, "ratio": med / HVID_MM, "t": t_,
-                                                "frame": Frame(fr_.img.copy(), fr_.t, fr_.t_drv, fr_.n),
-                                                "reading": rd_}
-                    self.changed += 1
+            for x in EYES:
+                lr = self.lum_range[x]
+                lr[0], lr[1] = min(lr[0], lums[x]), max(lr[1], lums[x])
+            exc = {x: lums[x] - self.lum_range[x][0] for x in EYES}
+            tol = {x: max(3.0, 0.1 * (self.lum_range[x][1] - self.lum_range[x][0])) for x in EYES}
+            rec["luzes"] = lums
+            want, scores = {}, {}
+            for x in EYES:
+                sc = exc[x] - exc[EYES[1 - EYES.index(x)]]
+                cur = ex[f"luz_{x}"]
+                scores[f"luz_{x}"] = sc
+                # mais estímulo daquele lado que o recorde, ou parecido e pupila menor
+                want[f"luz_{x}"] = (cur is None or sc > cur["estimulo"] + tol[x]
+                                    or (sc >= cur["estimulo"] - tol[x] and mm < cur["mm"]))
+            d = ex["escuro"]
+            # menos luz no próprio olho que o recorde, ou parecida e pupila maior
+            want["escuro"] = (d is None or lums[eye] < d["luz"] - tol[eye]
+                              or (lums[eye] <= d["luz"] + tol[eye] and mm > d["mm"]))
+        for k, yes in want.items():
+            if yes:
+                r = dict(rec, frame=Frame(fr_.img.copy(), fr_.t, fr_.t_drv, fr_.n), reading=rd_)
+                if self.mode == "dpar":
+                    r["luz"] = rec["luzes"][eye]
+                    r["estimulo"] = scores.get(k)
+                ex[k] = r
+                self.changed += 1
 
     def finish(self):
-        self.t_end = time.monotonic()
+        with self.lock:
+            self.t_end = time.monotonic()
+            for e in EYES:
+                self._advance(e, math.inf, final=True)
+            self.changed += 1
 
     def snapshot(self) -> dict:
         with self.lock:
-            return {"series": {e: list(v) for e, v in self.series.items()},
+            return {"mode": self.mode,
+                    "series": {e: list(v) for e, v in self.series.items()},
+                    "light": {e: list(v) for e, v in self.light.items()},
                     "extremes": {e: dict(v) for e, v in self.extremes.items()},
                     "duracao": self.duration}
+
+
+def dpar_summary(snap: dict) -> dict:
+    """Comparação entre os lados no DPAR (teste da lanterna alternada). Com a
+    lanterna num olho com DPAR as DUAS pupilas ficam maiores do que com a
+    lanterna no outro olho. Para cada pupila: (com luz em OD) − (com luz em
+    OE); a média dos dois olhos > 0 aponta OD, < 0 aponta OE. Cada pupila é
+    comparada com ela mesma, o que cancela anisocoria."""
+    ex = snap["extremes"]
+    out = {"olhos": {}, "avisos": [], "dif_por_olho": {}}
+    for e in EYES:
+        vals = [v for _, v in snap["light"].get(e, [])]
+        lo, hi = (min(vals), max(vals)) if vals else (None, None)
+        other = EYES[1 - EYES.index(e)]
+        esc, dire, cons = ex[e].get("escuro"), ex[e].get(f"luz_{e}"), ex[e].get(f"luz_{other}")
+        pct = lambda r: 100 * (esc["mm"] - r["mm"]) / esc["mm"] if r and esc and esc["mm"] > 0 else None
+        out["olhos"][e] = {"direta_pct": pct(dire), "consensual_pct": pct(cons), "luz_min": lo, "luz_max": hi}
+        if vals and hi - lo < DPAR_MIN_LUZ:
+            out["avisos"].append(f"Pouca variação de luz em {e} ({hi - lo:.0f} pontos): a lanterna atingiu esse "
+                                 f"olho? A sala estava em penumbra?")
+    # um lado só conta como estimulado se a luz dele subiu bem mais que a do outro
+    stim = {}
+    for x in EYES:
+        sc = [ex[e][f"luz_{x}"]["estimulo"] for e in EYES if ex[e].get(f"luz_{x}")]
+        stim[x] = max(sc) if sc else None
+        if stim[x] is None or stim[x] < DPAR_MIN_LUZ:
+            out["avisos"].append(f"Lanterna em {x} não detectada (a luz de {x} quase não subiu acima da do outro "
+                                 f"olho).")
+    ok = {x: stim[x] is not None and stim[x] >= DPAR_MIN_LUZ for x in EYES}
+    if all(ok.values()):
+        for e in EYES:
+            a_, b_ = ex[e].get("luz_OD"), ex[e].get("luz_OE")
+            if a_ and b_:
+                out["dif_por_olho"][e] = a_["mm"] - b_["mm"]
+        if abs(stim["OD"] - stim["OE"]) > DPAR_DIF_LUZ:
+            out["avisos"].append(f"O estímulo foi diferente nos dois lados (OD +{stim['OD']:.0f}, OE "
+                                 f"+{stim['OE']:.0f} pontos): mantenha a mesma distância e o mesmo ângulo.")
+    difs = list(out["dif_por_olho"].values())
+    out["diferenca_mm"] = float(np.mean(difs)) if difs else None
+    out["lado"] = None
+    if out["diferenca_mm"] is None:
+        out["texto"] = "Sem medidas suficientes com a lanterna em cada olho."
+    else:
+        diff = out["diferenca_mm"]
+        if abs(diff) >= DPAR_LIMIAR_MM:
+            out["lado"] = L = "OD" if diff > 0 else "OE"
+            out["texto"] = (f"Pupilas {abs(diff):.1f} mm maiores com a luz em {L}: resposta mais fraca ao "
+                            f"estimular {L} — compatível com DPAR em {L}.")
+        else:
+            out["texto"] = (f"Diferença de {abs(diff):.1f} mm entre luz em OD e em OE (abaixo de "
+                            f"{DPAR_LIMIAR_MM} mm): sem assimetria relevante.")
+    return out
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -3399,16 +3850,30 @@ if tk is not None:
                 self._update_buttons()
 
     class PupilScreen(Screen):
-        """Pupilometria: mede os dois olhos ao vivo; durante a avaliação
-        guarda o maior e o menor diâmetro de cada olho com a foto (trocada
-        sempre que é superada) e salva a página de resultado."""
+        """Pupilometria, dois modos: "luz" (resposta à luz: maior e menor
+        pupila de cada olho) e "dpar" (lanterna alternada em penumbra: pupila
+        com a maior e a menor luz em cada olho, com a luz de cada câmera).
+        Mede os dois olhos ao vivo; durante a avaliação guarda os extremos
+        com a foto (trocada sempre que é superada) e salva a página."""
 
         EYE_COLORS = {"OD": "#4c8dff", "OE": "#f59e4b"}
+        TW, TH = 132, 88               # miniaturas dos extremos
+        LIGHT_COLORS = {"OD": "#2b4a80", "OE": "#7a5530"}
+        GUIDE = {
+            "luz": "Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda "
+                   "a lanterna em cada olho). O programa guarda o MAIOR e o MENOR diâmetro de cada olho, com a "
+                   "foto; um novo recorde substitui o anterior.",
+            "dpar": "Sala em PENUMBRA, paciente olhando para longe. Use uma lanterna de foco estreito: ilumine um "
+                    "olho por ~3 s e passe rápido para o outro, 3–4 vezes, sempre à mesma distância e no mesmo "
+                    "ângulo. O programa mede a luz em cada olho e guarda a pupila de cada olho com a luz em OD, "
+                    "com a luz em OE e com a menor luz.",
+        }
 
         def __init__(self, parent, app):
             super().__init__(parent, app)
             F = app.fonts
             self.exam: PupilExam | None = None
+            self.mode = "luz"
             self.monitors: dict = {}
             self.saving = False
             self.folder: Path | None = None
@@ -3421,13 +3886,18 @@ if tk is not None:
             guide.pack(fill="x", padx=20, pady=(16, 12))
             txt = tk.Frame(guide, bg=C["card"])
             txt.pack(side="left", fill="both", expand=True, padx=16, pady=12)
-            tk.Label(txt, text="Pupila · resposta à luz", font=F["h1"], fg=C["text"], bg=C["card"],
-                     anchor="w").pack(fill="x")
-            tk.Label(txt, text="Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz "
-                               "(apague a sala, acenda a lanterna em cada olho). O programa guarda o MAIOR e o "
-                               "MENOR diâmetro de cada olho, com a foto; um novo recorde substitui o anterior.",
-                     font=F["small"], fg=C["muted"], bg=C["card"], anchor="w", justify="left",
-                     wraplength=720).pack(fill="x", pady=(4, 0))
+            head = tk.Frame(txt, bg=C["card"])
+            head.pack(fill="x")
+            self.title_lbl = tk.Label(head, text=PUPIL_TITLES["luz"], font=F["h1"], fg=C["text"], bg=C["card"],
+                                      anchor="w")
+            self.title_lbl.pack(side="left")
+            self.mode_sel = Segmented(head, [("luz", "Resposta à luz"), ("dpar", "DPAR")], self.set_mode,
+                                      F["small"], height=28)
+            self.mode_sel.pack(side="left", padx=(16, 0))
+            self.mode_sel.set("luz")
+            self.guide_lbl = tk.Label(txt, text=self.GUIDE["luz"], font=F["small"], fg=C["muted"], bg=C["card"],
+                                      anchor="w", justify="left", wraplength=720)
+            self.guide_lbl.pack(fill="x", pady=(4, 0))
             stk = tk.Frame(guide, bg=C["card"])
             stk.pack(side="left", padx=12)
             self.state_lbl = tk.Label(stk, text="", font=F["hint"], bg=C["card"], fg=C["muted"], anchor="w")
@@ -3452,7 +3922,7 @@ if tk is not None:
             row.columnconfigure(0, weight=1, uniform="p")
             row.columnconfigure(1, weight=1, uniform="p")
             row.rowconfigure(0, weight=1)
-            self.previews, self.now_lbl, self.now_sub, self.thumbs = {}, {}, {}, {}
+            self.previews, self.now_lbl, self.now_sub, self.thumbs, self.thumb_boxes = {}, {}, {}, {}, {}
             for k, eye in enumerate(EYES):
                 col = tk.Frame(row, bg=C["bg"])
                 col.grid(row=0, column=k, sticky="nsew", padx=(0, 8) if k == 0 else (8, 0))
@@ -3470,14 +3940,16 @@ if tk is not None:
                 self.now_sub[eye] = tk.Label(cur, text="", font=F["small"], fg=C["muted"], bg=C["card"], anchor="w",
                                              justify="left")
                 self.now_sub[eye].pack(fill="x")
-                for kind, title, sub in reversed(PUPIL_EXTREMES):
+                for k in (2, 1, 0):        # 3ª só no DPAR (menor luz)
                     box = tk.Frame(st, bg=C["card"])
-                    box.pack(side="right", padx=(0, 12), pady=10)
-                    cv = tk.Canvas(box, width=150, height=100, bg=C["video"], highlightthickness=0)
+                    box.pack(side="right", padx=(0, 10), pady=10)
+                    cv = tk.Canvas(box, width=self.TW, height=self.TH, bg=C["video"], highlightthickness=0)
                     cv.pack()
-                    lbl = tk.Label(box, text=f"{title}: --", font=F["small"], fg=C["text"], bg=C["card"])
+                    lbl = tk.Label(box, text="", font=F["small"], fg=C["text"], bg=C["card"])
                     lbl.pack(pady=(4, 0))
-                    self.thumbs[(eye, kind)] = (cv, lbl, title)
+                    self.thumbs[(eye, k)] = (cv, lbl)
+                    self.thumb_boxes[(eye, k)] = box
+                self.thumb_boxes[(eye, 2)].pack_forget()
 
             self.chart = tk.Canvas(self, height=116, bg=C["card"], highlightthickness=0)
             self.chart.pack(fill="x", padx=20, pady=(10, 0))
@@ -3529,6 +4001,26 @@ if tk is not None:
             return False
 
         # -- ações ------------------------------------------------------------
+        def set_mode(self, mode):
+            if self.saving or (self.exam is not None and self.exam.t_end is None):
+                self.mode_sel.set(self.mode)
+                return
+            self.mode = mode
+            self.mode_sel.set(mode)
+            self.title_lbl.configure(text=PUPIL_TITLES[mode])
+            self.guide_lbl.configure(text=self.GUIDE[mode])
+            for e in EYES:
+                if mode == "dpar":
+                    self.thumb_boxes[(e, 2)].pack(side="right", padx=(0, 10), pady=10,
+                                                  before=self.thumb_boxes[(e, 1)])
+                else:
+                    self.thumb_boxes[(e, 2)].pack_forget()
+            self.reset()
+            self.saved_lbl.configure(text="")
+            self.open_btn.pack_forget()
+            if mode == "dpar":
+                self.app.toast.show("DPAR: apague as luzes da sala e use uma lanterna de foco estreito.", "info", 5000)
+
         def start(self):
             if self.saving or (self.exam is not None and self.exam.t_end is None):
                 return
@@ -3538,7 +4030,7 @@ if tk is not None:
             if not any(self.app.rig.cams[e].ok for e in EYES):
                 self.app.toast.show("Nenhuma câmera com imagem.", "erro")
                 return
-            self.exam = PupilExam()
+            self.exam = PupilExam(self.mode)
             self.folder = None
             self._shown_changed = -1
             self.saved_lbl.configure(text="")
@@ -3565,7 +4057,7 @@ if tk is not None:
                 return
             app, rig, now = self.app, self.app.rig, datetime.now()
             self.folder = Path(app.cfg["saida"]).expanduser() / \
-                f"{now:%Y-%m-%d_%H%M%S}_{safe_name(app.patient_raw())}_pupila"
+                f"{now:%Y-%m-%d_%H%M%S}_{safe_name(app.patient_raw())}_{'dpar' if ex.mode == 'dpar' else 'pupila'}"
             info = {
                 "paciente": app.patient_raw(),
                 "data": now.strftime("%d/%m/%Y %H:%M"),
@@ -3584,18 +4076,22 @@ if tk is not None:
             def work():
                 try:
                     save_pupil_exam(folder, snap, info)
-                    self.after(0, lambda: self._saved(folder))
+                    self.after(0, lambda: self._saved(folder, snap))
                 except Exception as ex_:
                     msg = f"{type(ex_).__name__}: {ex_}"
                     self.after(0, lambda: self._save_failed(msg))
             threading.Thread(target=work, daemon=True).start()
 
-        def _saved(self, folder):
+        def _saved(self, folder, snap):
             self.saving = False
-            self.saved_lbl.configure(text=f"✓ Salvo em {folder.name}   ·   resultado.png · .pdf · pupila.csv · imagens/")
+            self.saved_lbl.configure(text=f"✓ Salvo em {folder.name}   ·   resultado.png · .pdf · pupila.csv · "
+                                          f"luz.csv · imagens/")
             self.open_btn.pack(side="right")
             self._update_buttons()
-            self.app.toast.show("Avaliação da pupila salva.", "ok")
+            if snap.get("mode") == "dpar":
+                self.app.toast.show("DPAR salvo. " + dpar_summary(snap)["texto"], "ok", 8000)
+            else:
+                self.app.toast.show("Avaliação da pupila salva.", "ok")
 
         def _save_failed(self, msg):
             self.saving = False
@@ -3613,23 +4109,29 @@ if tk is not None:
             self.b_start.set_enabled(not running and not self.saving)
             self.b_stop.set_enabled(running and not self.saving)
             self.b_reset.set_enabled(self.exam is not None and not running and not self.saving)
+            self.mode_sel.set_enabled(not running and not self.saving)
 
         def _draw_thumbs(self, snap):
-            for (eye, kind), (cv, lbl, title) in self.thumbs.items():
-                r = snap["extremes"][eye][kind] if snap else None
+            kinds = PUPIL_KINDS[self.mode]
+            for (eye, k), (cv, lbl) in self.thumbs.items():
+                if k >= len(kinds):
+                    continue
+                kind, title, _ = kinds[k]
+                r = snap["extremes"][eye].get(kind) if snap else None
                 cv.delete("all")
                 if r is None:
-                    cv.create_text(75, 50, text="—", fill=C["faint"], font=self.app.fonts["body"])
+                    cv.create_text(self.TW / 2, self.TH / 2, text="—", fill=C["faint"], font=self.app.fonts["body"])
                     lbl.configure(text=f"{title}: --")
                     continue
                 img = draw_pupil(r["frame"].img.copy(), r["reading"], label=False)
                 h, w = img.shape[:2]
-                s = min(150 / w, 100 / h)
+                s = min(self.TW / w, self.TH / h)
                 small = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
                 ph = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
-                self._thumb_photos[(eye, kind)] = ph
-                cv.create_image(75, 50, image=ph)
-                lbl.configure(text=f"{title}: {r['mm']:.1f} mm · {r['t']:.1f} s")
+                self._thumb_photos[(eye, k)] = ph
+                cv.create_image(self.TW / 2, self.TH / 2, image=ph)
+                extra = "" if self.mode == "dpar" else f" · {r['t']:.1f} s"
+                lbl.configure(text=f"{title}: {r['mm']:.1f} mm{extra}")
 
         def _draw_chart(self, snap):
             cv = self.chart
@@ -3637,46 +4139,66 @@ if tk is not None:
             W, H = max(10, cv.winfo_width()), max(10, cv.winfo_height())
             f = self.app.fonts["small"]
             series = snap["series"] if snap else {}
-            vals = [v[1] for e in EYES for v in series.get(e, [])]
+            light = snap.get("light", {}) if snap else {}
+            dpar = bool(snap) and snap.get("mode") == "dpar"
+            vals = [v[1] for e in EYES for v in series.get(e, []) if v[6]]
             if not vals:
                 cv.create_text(W / 2, H / 2, fill=C["faint"], font=f,
-                               text="o gráfico do diâmetro aparece durante a avaliação")
+                               text="o gráfico do diâmetro aparece durante a avaliação (com ~0,5 s de atraso)"
+                               + (" · luz de cada olho em traço escuro" if self.mode == "dpar" else ""))
                 return
             lo, hi = math.floor(min(vals) - 0.3), math.ceil(max(vals) + 0.3)
             T = max(10.0, snap["duracao"])
-            x0, x1, y0, y1 = 56, W - 16, 12, H - 22
+            x0, x1, y0, y1 = 56, W - (44 if dpar else 16), 12, H - 22
             X = lambda t: x0 + (x1 - x0) * t / T
-            Y = lambda v: y1 - (y1 - y0) * (v - lo) / max(1e-6, hi - lo)
+            Y = lambda v: y1 - (y1 - y0) * (min(hi, max(lo, v)) - lo) / max(1e-6, hi - lo)
+            YL = lambda v: y1 - (y1 - y0) * v / 100.0
             step = 1 if hi - lo <= 6 else 2
             for v in range(int(lo), int(hi) + 1, step):
                 cv.create_line(x0, Y(v), x1, Y(v), fill=C["border"])
                 cv.create_text(x0 - 8, Y(v), text=f"{v} mm", anchor="e", fill=C["muted"], font=f)
+            if dpar:
+                for v in (0, 50, 100):
+                    cv.create_text(x1 + 6, YL(v), text=f"{v}%", anchor="w", fill=C["muted"], font=f)
             tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if T / s <= 12)
             for k in range(0, int(T) + 1, tstep):
                 cv.create_text(X(k), H - 10, text=f"{k} s", fill=C["muted"], font=f)
-            for e in EYES:
-                pts = series.get(e, [])
+
+            def poly(pts, col, width):
                 if len(pts) > 400:                     # o gráfico não precisa de todos os pontos
                     pts = pts[:: len(pts) // 400 + 1]
                 seg = []
-                for i, p in enumerate(pts):
-                    if seg and p[0] - pts[i - 1][0] > 0.6:
+                for i, (t, y) in enumerate(pts):
+                    if seg and t - pts[i - 1][0] > 0.6:
                         if len(seg) > 3:
-                            cv.create_line(*seg, fill=self.EYE_COLORS[e], width=2)
+                            cv.create_line(*seg, fill=col, width=width)
                         seg = []
-                    seg += [X(p[0]), Y(p[1])]
+                    seg += [X(t), y]
                 if len(seg) > 3:
-                    cv.create_line(*seg, fill=self.EYE_COLORS[e], width=2)
-                for kind, _, _ in PUPIL_EXTREMES:
-                    r = snap["extremes"][e][kind]
+                    cv.create_line(*seg, fill=col, width=width)
+
+            if dpar:
+                for e in EYES:
+                    poly([(t, YL(v)) for t, v in light.get(e, [])], self.LIGHT_COLORS[e], 2)
+            for e in EYES:
+                for p in series.get(e, []):
+                    if not p[6]:
+                        cx, cy = X(p[0]), Y(p[1])
+                        cv.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=C["rec"], outline="")
+                poly([(p[0], Y(p[1])) for p in series.get(e, []) if p[6]], self.EYE_COLORS[e], 2)
+                for r in snap["extremes"][e].values():
                     if r:
                         cx, cy = X(r["t"]), Y(r["mm"])
                         cv.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, outline=self.EYE_COLORS[e], width=2,
                                        fill=C["card"])
-            for k, e in enumerate(EYES):
-                lx = x1 - 110 + k * 56
-                cv.create_line(lx, y0 + 6, lx + 18, y0 + 6, fill=self.EYE_COLORS[e], width=3)
-                cv.create_text(lx + 24, y0 + 6, text=e, anchor="w", fill=C["text"], font=f)
+            items = [(e, self.EYE_COLORS[e]) for e in EYES]
+            if dpar:
+                items += [(f"luz {e}", self.LIGHT_COLORS[e]) for e in EYES]
+            lx = x1
+            for label, col in reversed(items):
+                lx -= f.measure(label) + 34
+                cv.create_line(lx, y0 + 6, lx + 18, y0 + 6, fill=col, width=3)
+                cv.create_text(lx + 24, y0 + 6, text=label, anchor="w", fill=C["text"], font=f)
 
         def tick(self):
             self._n += 1
@@ -3694,8 +4216,9 @@ if tk is not None:
                     self.previews[eye].show(fr, info, msg)
                 if rd is not None:
                     self.now_lbl[eye].configure(text=f"{rd.mm:.1f} mm")
+                    extra = f" · luz {frame_light(fr.img):.0f}%" if self.mode == "dpar" else ""
                     self.now_sub[eye].configure(text=f"P/I {rd.ratio:.2f} · íris {2 * rd.iris[2]:.0f} px\n"
-                                                     f"confiança {rd.conf:.2f}")
+                                                     f"confiança {rd.conf:.2f}{extra}")
                 else:
                     self.now_lbl[eye].configure(text="--")
                     self.now_sub[eye].configure(text="sem medida\n(piscada, foco ou luz IR)" if fr is not None

@@ -36,8 +36,11 @@ import androidx.compose.ui.unit.sp
 import br.oculodiag.EYES
 import br.oculodiag.EYE_NAMES
 import br.oculodiag.MODES
-import br.oculodiag.PUPIL_EXTREMES
+import br.oculodiag.PUPIL_KINDS
 import br.oculodiag.PUPIL_MODE
+import br.oculodiag.PUPIL_TITLES
+import br.oculodiag.dparSummary
+import br.oculodiag.frameLight
 import br.oculodiag.PupilExam
 import br.oculodiag.PupilMonitor
 import br.oculodiag.PupilSnapshot
@@ -57,13 +60,25 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 
-/** Pupilometria: mede os dois olhos ao vivo; durante a avaliação guarda o
- *  maior e o menor diâmetro de cada olho com a foto e salva a página. */
+/** Pupilometria, dois modos: "luz" (resposta à luz: maior e menor pupila de
+ *  cada olho) e "dpar" (lanterna alternada em penumbra: pupila de cada olho com
+ *  a luz em OD, com a luz em OE e com a menor luz, mais a luz de cada câmera).
+ *  Mede os dois olhos ao vivo; guarda os extremos com a foto e salva a página. */
 class PupilCtl(app: OculoApp) : ScreenCtl(app) {
     companion object {
         val EYE_COLORS = mapOf("OD" to Color(0xFF4C8DFF), "OE" to Color(0xFFF59E4B))
+        val LIGHT_COLORS = mapOf("OD" to Color(0xFF2B4A80), "OE" to Color(0xFF7A5530))
+        val GUIDE = mapOf(
+            "luz" to "Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda a " +
+                "lanterna em cada olho). O app guarda o MAIOR e o MENOR diâmetro de cada olho, com a foto.",
+            "dpar" to "Sala em PENUMBRA, paciente olhando para longe. Lanterna de foco estreito: ilumine um olho ~3 s e " +
+                "passe rápido para o outro, 3–4 vezes, à mesma distância e ângulo. O app guarda a pupila de cada olho " +
+                "com a luz em OD, com a luz em OE e com a menor luz.",
+        )
     }
 
+    var mode by mutableStateOf("luz")
+        private set
     var exam by mutableStateOf<PupilExam?>(null)
     var saving by mutableStateOf(false)
     var savedText by mutableStateOf("")
@@ -116,6 +131,15 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
         return false
     }
 
+    fun setMode(m: String) {
+        if (saving || running || m == mode) return
+        mode = m
+        reset()
+        savedText = ""
+        exported = null
+        if (m == "dpar") app.toast("DPAR: apague as luzes da sala e use uma lanterna de foco estreito.", "info", 5000)
+    }
+
     fun start() {
         if (saving || running) return
         if (app.rig.busy) {
@@ -126,7 +150,7 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
             app.toast("Nenhuma câmera com imagem.", "erro")
             return
         }
-        exam = PupilExam()
+        exam = PupilExam(mode)
         thumbs.clear()
         snap = null
         shownChanged = -1
@@ -155,7 +179,8 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
         val rig = app.rig
         val now = Date()
         val folder = File(app.outRoot,
-            "${SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(now)}_${safeName(app.patientRaw())}_pupila")
+            "${SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(now)}_${safeName(app.patientRaw())}_" +
+                if (ex.mode == "dpar") "dpar" else "pupila")
         val info = ReportInfo(
             paciente = app.patientRaw(),
             data = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US).format(now),
@@ -174,8 +199,9 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
                 app.ui {
                     saving = false
                     exported = exp
-                    savedText = "✓ Salvo em ${exp?.display ?: folder.absolutePath}   ·   resultado.png · .pdf · pupila.csv · imagens/"
-                    app.toast("Avaliação da pupila salva.", "ok")
+                    savedText = "✓ Salvo em ${exp?.display ?: folder.absolutePath}   ·   resultado.png · .pdf · pupila.csv · luz.csv · imagens/"
+                    if (s.mode == "dpar") app.toast("DPAR salvo. " + dparSummary(s).texto, "ok", 8000)
+                    else app.toast("Avaliação da pupila salva.", "ok")
                 }
             } catch (e: Exception) {
                 app.ui {
@@ -193,7 +219,7 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
         if (ex.changed != shownChanged) {
             val s = ex.snapshot()
             shownChanged = ex.changed
-            for (e in EYES) for ((kind, _, _) in PUPIL_EXTREMES) {
+            for (e in EYES) for (kind in ex.kinds) {
                 val r = s.extremes[e]?.get(kind) ?: continue
                 thumbs["$e:$kind"] = markedBitmap(r)
             }
@@ -214,10 +240,13 @@ fun PupilScreen(app: OculoApp) {
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.card).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Label("Pupila · resposta à luz", C.text, 17.sp, bold = true)
-                Label("Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda a " +
-                    "lanterna em cada olho). O app guarda o MAIOR e o MENOR diâmetro de cada olho, com a foto.",
-                    C.muted, 11.sp, maxLines = 3)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Label(PUPIL_TITLES.getValue(ctl.mode), C.text, 17.sp, bold = true)
+                    HSpace(12.dp)
+                    Segmented(listOf("luz" to "Resposta à luz", "dpar" to "DPAR"), ctl.mode, { ctl.setMode(it) },
+                        enabled = !running && !ctl.saving, height = 28.dp, fontSize = 11.sp)
+                }
+                Label(PupilCtl.GUIDE.getValue(ctl.mode), C.muted, 11.sp, maxLines = 3)
             }
             Column(Modifier.padding(horizontal = 12.dp)) {
                 val (text, col) = when {
@@ -253,13 +282,16 @@ fun PupilScreen(app: OculoApp) {
                         Column(Modifier.weight(1f)) {
                             Label("AGORA", C.muted, 10.sp, bold = true)
                             Label(rd?.let { "${f1(it.mm)} mm" } ?: "--", PupilCtl.EYE_COLORS.getValue(eye), 22.sp, bold = true, mono = true)
-                            Label(rd?.let { "P/I ${f2(it.ratio)} · íris ${(2 * it.iris.third).toInt()} px · conf. ${f2(it.conf)}" }
+                            val luz = if (ctl.mode == "dpar" && fr != null) " · luz ${frameLight(fr.img).toInt()}%" else ""
+                            Label(rd?.let { "P/I ${f2(it.ratio)} · íris ${(2 * it.iris.third).toInt()} px · conf. ${f2(it.conf)}$luz" }
                                 ?: if (fr != null) "sem medida (piscada, foco ou luz IR)" else "", C.muted, 10.sp, maxLines = 2)
                         }
-                        for ((kind, title, _) in PUPIL_EXTREMES) {
+                        val kinds = PUPIL_KINDS.getValue(ctl.mode)
+                        val (tw, th) = if (kinds.size == 3) 80.dp to 54.dp else 96.dp to 64.dp
+                        for ((kind, title, _) in kinds) {
                             val r = ctl.snap?.extremes?.get(eye)?.get(kind)
                             Column(Modifier.padding(start = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Box(Modifier.size(96.dp, 64.dp).background(C.video), contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(tw, th).background(C.video), contentAlignment = Alignment.Center) {
                                     val b = ctl.thumbs["$eye:$kind"]
                                     if (r != null && b != null) Image(b.asImageBitmap(), null, contentScale = ContentScale.Fit,
                                         modifier = Modifier.fillMaxSize())
@@ -295,18 +327,20 @@ private fun PupilChart(snap: PupilSnapshot?, modifier: Modifier) {
         }
         val nc = drawContext.canvas.nativeCanvas
         val series = snap?.series.orEmpty()
-        val vals = EYES.flatMap { e -> series[e].orEmpty().map { it.mm } }
-        if (vals.isEmpty()) {
+        val vals = EYES.flatMap { e -> series[e].orEmpty().filter { it.valid }.map { it.mm } }
+        if (snap == null || vals.isEmpty()) {
             paint.textAlign = android.graphics.Paint.Align.CENTER
             paint.color = C.faint.argb()
-            nc.drawText("o gráfico do diâmetro aparece durante a avaliação", W / 2, H / 2, paint)
+            nc.drawText("o gráfico do diâmetro aparece durante a avaliação (com ~0,5 s de atraso)", W / 2, H / 2, paint)
             return@Canvas
         }
+        val dpar = snap.mode == "dpar"
         val lo = floor(vals.min() - 0.3); val hi = ceil(vals.max() + 0.3)
-        val T = max(10.0, snap!!.duracao)
-        val x0 = 46.dp.toPx(); val x1 = W - 12.dp.toPx(); val y0 = 8.dp.toPx(); val y1 = H - 16.dp.toPx()
+        val T = max(10.0, snap.duracao)
+        val x0 = 46.dp.toPx(); val x1 = W - (if (dpar) 38.dp else 12.dp).toPx(); val y0 = 8.dp.toPx(); val y1 = H - 16.dp.toPx()
         fun X(t: Double) = (x0 + (x1 - x0) * t / T).toFloat()
-        fun Y(v: Double) = (y1 - (y1 - y0) * (v - lo) / max(1e-6, hi - lo)).toFloat()
+        fun Y(v: Double) = (y1 - (y1 - y0) * (v.coerceIn(lo, hi) - lo) / max(1e-6, hi - lo)).toFloat()
+        fun YL(v: Double) = (y1 - (y1 - y0) * v / 100.0).toFloat()
         val step = if (hi - lo <= 6) 1 else 2
         var v = lo.toInt()
         paint.textAlign = android.graphics.Paint.Align.RIGHT
@@ -315,6 +349,10 @@ private fun PupilChart(snap: PupilSnapshot?, modifier: Modifier) {
             nc.drawText("$v mm", x0 - 6.dp.toPx(), Y(v.toDouble()) + 4.dp.toPx(), paint)
             v += step
         }
+        if (dpar) {
+            paint.textAlign = android.graphics.Paint.Align.LEFT
+            for (p in listOf(0, 50, 100)) nc.drawText("$p%", x1 + 4.dp.toPx(), YL(p.toDouble()) + 4.dp.toPx(), paint)
+        }
         paint.textAlign = android.graphics.Paint.Align.CENTER
         val tstep = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300).firstOrNull { T / it <= 12 } ?: 600
         var k = 0
@@ -322,34 +360,40 @@ private fun PupilChart(snap: PupilSnapshot?, modifier: Modifier) {
             nc.drawText("$k s", X(k.toDouble()), H - 3.dp.toPx(), paint)
             k += tstep
         }
-        for (e in EYES) {
-            var pts = series[e].orEmpty()
-            if (pts.size > 400) pts = pts.filterIndexed { i, _ -> i % (pts.size / 400 + 1) == 0 }
-            val col = PupilCtl.EYE_COLORS.getValue(e)
+        fun poly(all: List<Pair<Double, Float>>, col: Color) {
+            val pts = if (all.size > 400) all.filterIndexed { i, _ -> i % (all.size / 400 + 1) == 0 } else all
             var path = Path()
             var len = 0
             for ((i, p) in pts.withIndex()) {
-                if (len > 0 && p.t - pts[i - 1].t > 0.6) {
+                if (len > 0 && p.first - pts[i - 1].first > 0.6) {
                     if (len > 1) drawPath(path, col, style = Stroke(2.dp.toPx()))
                     path = Path(); len = 0
                 }
-                if (len == 0) path.moveTo(X(p.t), Y(p.mm)) else path.lineTo(X(p.t), Y(p.mm))
+                if (len == 0) path.moveTo(X(p.first), p.second) else path.lineTo(X(p.first), p.second)
                 len++
             }
             if (len > 1) drawPath(path, col, style = Stroke(2.dp.toPx()))
-            for ((kind, _, _) in PUPIL_EXTREMES) {
-                val r = snap.extremes[e]?.get(kind) ?: continue
+        }
+        if (dpar) for (e in EYES) poly(snap.light[e].orEmpty().map { it.t to YL(it.v) }, PupilCtl.LIGHT_COLORS.getValue(e))
+        for (e in EYES) {
+            val col = PupilCtl.EYE_COLORS.getValue(e)
+            for (p in series[e].orEmpty()) if (!p.valid) drawCircle(C.rec, 2.dp.toPx(), Offset(X(p.t), Y(p.mm)))
+            poly(series[e].orEmpty().filter { it.valid }.map { it.t to Y(it.mm) }, col)
+            for (r in snap.extremes[e].orEmpty().values) {
+                if (r == null) continue
                 drawCircle(C.card, 5.dp.toPx(), Offset(X(r.t), Y(r.mm)))
                 drawCircle(col, 5.dp.toPx(), Offset(X(r.t), Y(r.mm)), style = Stroke(2.dp.toPx()))
             }
         }
         paint.textAlign = android.graphics.Paint.Align.LEFT
         paint.color = C.text.argb()
-        for ((i, e) in EYES.withIndex()) {
-            val lx = x1 - 110.dp.toPx() + i * 56.dp.toPx()
-            drawLine(PupilCtl.EYE_COLORS.getValue(e), Offset(lx, y0 + 6.dp.toPx()), Offset(lx + 18.dp.toPx(), y0 + 6.dp.toPx()), 3.dp.toPx())
-            nc.drawText(e, lx + 24.dp.toPx(), y0 + 10.dp.toPx(), paint)
+        val items = EYES.map { it to PupilCtl.EYE_COLORS.getValue(it) } +
+            if (dpar) EYES.map { "luz $it" to PupilCtl.LIGHT_COLORS.getValue(it) } else emptyList()
+        var lx = x1
+        for ((label, col) in items.reversed()) {
+            lx -= paint.measureText(label) + 30.dp.toPx()
+            drawLine(col, Offset(lx, y0 + 6.dp.toPx()), Offset(lx + 18.dp.toPx(), y0 + 6.dp.toPx()), 3.dp.toPx())
+            nc.drawText(label, lx + 24.dp.toPx(), y0 + 10.dp.toPx(), paint)
         }
     }
 }
-
