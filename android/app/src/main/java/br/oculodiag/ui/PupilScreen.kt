@@ -131,7 +131,7 @@ class PupilCtl(app: OculoApp) : ScreenCtl(app) {
         return false
     }
 
-    fun setMode(m: String) {
+    fun chooseMode(m: String) {
         if (saving || running || m == mode) return
         mode = m
         reset()
@@ -243,7 +243,7 @@ fun PupilScreen(app: OculoApp) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Label(PUPIL_TITLES.getValue(ctl.mode), C.text, 17.sp, bold = true)
                     HSpace(12.dp)
-                    Segmented(listOf("luz" to "Resposta à luz", "dpar" to "DPAR"), ctl.mode, { ctl.setMode(it) },
+                    Segmented(listOf("luz" to "Resposta à luz", "dpar" to "DPAR"), ctl.mode, { ctl.chooseMode(it) },
                         enabled = !running && !ctl.saving, height = 28.dp, fontSize = 11.sp)
                 }
                 Label(PupilCtl.GUIDE.getValue(ctl.mode), C.muted, 11.sp, maxLines = 3)
