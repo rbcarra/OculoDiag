@@ -16,7 +16,9 @@ Quatro telas (F1 / F2 / F3 / F4):
                  opcionalmente mede a pupila em cada quadro
   4. Pupila      mede a pupila de cada olho (relativa à íris) durante a
                  avaliação e guarda o maior (menos luz) e o menor (mais luz)
-                 diâmetro de cada olho, com a foto de cada um
+                 diâmetro de cada olho, com a foto de cada um; DPAR (lanterna
+                 alternada); LED (estimulador do headset: "prontidão" espera o
+                 código de flashes e registra o fim de cada etapa do protocolo)
 
 Toda imagem é mostrada e salva na VISTA DO EXAMINADOR (de frente para o
 paciente): OD à esquerda, OE à direita.
@@ -33,6 +35,7 @@ Dependências: opencv-python, numpy, pillow, tkinter
 from __future__ import annotations
 
 import argparse
+import bisect
 import glob
 import json
 import math
@@ -62,7 +65,7 @@ try:
 except ImportError:  # permite usar/testar o núcleo sem interface
     tk = None
 
-VERSION = "1.4"
+VERSION = "1.5"
 CONFIG_PATH = Path.home() / ".oculodiag.json"
 
 EYES = ("OD", "OE")
@@ -366,10 +369,34 @@ class SimCapture:
         self.rng = rng
         self.pr = 22.0
 
+    # estimulador LED simulado (modo LED, teclas 2/3/4): (início, nº de flashes);
+    # o "relógio do ATtiny" anda 3 % devagar, para exercitar a correção de escala
+    led = None
+    led_par = {"OD": 0, "OE": 1}       # paridade da câmera de cada olho
+    led_scale = 1.03
+    lantern = True                     # lanterna em ciclos (desligada no modo LED)
+
     @staticmethod
-    def lit(now: float) -> int | None:
-        """Paridade da câmera sob a lanterna simulada (None = escuro)."""
-        return (None, 0, 1)[int(now / 3.0) % 3]
+    def lit(now: float) -> set:
+        """Paridades das câmeras com luz (vazio = escuro)."""
+        if SimCapture.led is not None:
+            t0, n = SimCapture.led
+            t = (now - t0) / SimCapture.led_scale
+            if t < 0:
+                return set()
+            if t < 0.25 * n:                                   # código: 100 ms aceso / 150 apagado
+                return {0, 1} if t % 0.25 < 0.1 else set()
+            t -= 0.25 * n + LED_BASAL_S
+            for s, d in LED_PROTOCOLS[n]["passos"] if t >= 0 and n in LED_PROTOCOLS else ():
+                if t < d:
+                    return {SimCapture.led_par[x] for x in LED_LIT[s]}
+                t -= d
+            if t > 0:
+                SimCapture.led = None
+            return set()
+        if not SimCapture.lantern:
+            return set()
+        return (set(), {0}, {1})[int(now / 3.0) % 3]
 
     def isOpened(self):
         return True
@@ -409,14 +436,14 @@ class SimCapture:
             eye = np.full((h, w, 3), 200, np.uint8)
             ix, iy = int(w / 2 + self.gx * 60 * s), int(h / 2 + self.gy * 34 * s)
             lit = SimCapture.lit(now)
-            drive = {None: 0.0, 0: 0.55, 1: 1.0}[lit]             # câmera par: resposta menor (DPAR)
+            drive = min(1.0, sum({0: 0.55, 1: 1.0}[p] for p in lit))   # câmera par: resposta menor (DPAR)
             self.pr += (22.0 * (1 - 0.5 * drive) - self.pr) * (1.0 - math.exp(-dt / 0.45))
             pr = self.pr * s
             cv2.circle(eye, (ix, iy), int(54 * s), (92, 92, 92), -1, cv2.LINE_AA)
             cv2.circle(eye, (ix, iy), int(pr), (28, 28, 28), -1, cv2.LINE_AA)
             cv2.circle(eye, (ix + int(9 * s), iy - int(9 * s)), max(2, int(4 * s)), (250, 250, 250), -1, cv2.LINE_AA)
             img = eye * self.mask + self.skin * (1 - self.mask)
-            gain = 1.25 if lit == self.index % 2 else 0.8
+            gain = 1.25 if self.index % 2 in lit else 0.8
             img = np.clip(img * gain, 0, 255).astype(np.uint8)
         img = cv2.add(img, self.noise[self.k % len(self.noise)])
         self.k += 1
@@ -1992,9 +2019,11 @@ PUPIL_KINDS = {
     "luz": (("max", "Maior pupila", "menos luz · midríase"), ("min", "Menor pupila", "mais luz · miose")),
     "dpar": (("luz_OD", "Luz em OD", "lanterna no olho direito"), ("luz_OE", "Luz em OE", "lanterna no olho esquerdo"),
              ("escuro", "Menor luz", "penumbra")),
+    "led": (),          # modo LED: registros por etapa, não extremos
 }
 KIND_FILES = {"max": "maior", "min": "menor", "luz_OD": "luz_em_OD", "luz_OE": "luz_em_OE", "escuro": "menor_luz"}
-PUPIL_TITLES = {"luz": "Pupila · resposta à luz", "dpar": "DPAR · defeito pupilar aferente relativo"}
+PUPIL_TITLES = {"luz": "Pupila · resposta à luz", "dpar": "DPAR · defeito pupilar aferente relativo",
+                "led": "Pupila · estímulo LED padronizado"}
 EYE_RGB = {"OD": (37, 99, 235), "OE": (234, 88, 12)}
 REJECT_RGB = (220, 38, 38)
 
@@ -2021,20 +2050,25 @@ def _pupil_chart(d: ImageDraw.ImageDraw, box: tuple, snap: dict, fonts: tuple):
         return
     lo, hi = math.floor(min(vals) - 0.3), math.ceil(max(vals) + 0.3)
     T = max(1.0, max(ts))
-    with_light = mode == "dpar"
+    T0 = min(0.0, min(ts)) if mode == "led" else 0.0     # LED: código e basal antes de t = 0
+    with_light = mode in ("dpar", "led")
     px0, py0, px1, py1 = x0 + 46, y0 + 8, x1 - (44 if with_light else 10), y1 - 28
-    X = lambda t: px0 + (px1 - px0) * t / T
+    X = lambda t: px0 + (px1 - px0) * (t - T0) / (T - T0)
     Y = lambda v: py1 - (py1 - py0) * (min(hi, max(lo, v)) - lo) / max(1e-6, hi - lo)
     YL = lambda v: py1 - (py1 - py0) * v / 100.0
     step = 1 if hi - lo <= 8 else 2
+    for p in snap.get("etapas", []):             # LED: faixa de cada etapa, na cor do cenário
+        if p.get("ini") is not None and p.get("fim") is not None:
+            col = LED_SCEN_RGB[p["cenario"]] if p["valida"] else (248, 249, 250)
+            d.rectangle((X(p["ini"]), py0, X(p["fim"]), py1), fill=col)
     for v in range(int(lo), int(hi) + 1, step):
         d.line((px0, Y(v), px1, Y(v)), fill=grid, width=1)
         d.text((x0, Y(v) - 8), f"{v} mm", font=f_s, fill=muted)
     if with_light:
         for v in (0, 50, 100):
             d.text((px1 + 6, YL(v) - 8), f"{v}%", font=f_s, fill=muted)
-    tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if T / s <= 12)
-    for k in range(0, int(T) + 1, tstep):
+    tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if (T - T0) / s <= 12)
+    for k in range(int(math.ceil(T0 / tstep)) * tstep, int(T) + 1, tstep):
         d.line((X(k), py1, X(k), py1 + 4), fill=muted)
         d.text((X(k) - 8, py1 + 8), f"{k} s", font=f_s, fill=muted)
 
@@ -2058,8 +2092,9 @@ def _pupil_chart(d: ImageDraw.ImageDraw, box: tuple, snap: dict, fonts: tuple):
                 cx, cy = X(p[0]), Y(p[1])
                 d.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=REJECT_RGB)
         poly([(p[0], Y(p[1])) for p in good[e]], EYE_RGB[e], 2, 0.5)
-        for kind in kinds:
-            ex = snap["extremes"].get(e, {}).get(kind)
+        marks = [snap["extremes"].get(e, {}).get(kind) for kind in kinds]
+        marks += [r.get(e) for r in snap.get("registros", {}).values()]      # LED: registro de cada etapa
+        for ex in marks:
             if ex:
                 cx, cy = X(ex["t"]), Y(ex["mm"])
                 d.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline=EYE_RGB[e], width=2, fill="white")
@@ -2417,8 +2452,10 @@ class PupilExam:
             ok = mad <= HAMPEL_MAX_SPREAD_MM and abs(rd.mm - med) <= max(HAMPEL_MIN_MM, HAMPEL_K * mad)
         lum = self._light_at(eye, t)
         self.series[eye].append((t, rd.mm, rd.ratio, 2 * rd.r, 2 * rd.iris[2], rd.conf, ok, lum))
-        if not ok:
-            return
+        if ok:
+            self._on_valid(eye, t, fr, rd, lum)
+
+    def _on_valid(self, eye, t, fr, rd, lum):
         v = self._valid[eye]
         v.append((t, fr, rd, lum))
         while v and v[0][0] < t - SMOOTH_S:
@@ -2532,6 +2569,702 @@ def dpar_summary(snap: dict) -> dict:
             out["texto"] = (f"Diferença de {abs(diff):.1f} mm entre luz em OD e em OE (abaixo de "
                             f"{DPAR_LIMIAR_MM} mm): sem assimetria relevante.")
     return out
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  Estímulo LED padronizado (estimulador DPAR Digispark, ver modoled.md)
+# ════════════════════════════════════════════════════════════════════════
+# O estimulador acende 2 LEDs brancos em cada olho dentro do headset. Ao
+# apertar o botão ele pisca os DOIS lados N vezes (100 ms aceso / 150 ms
+# apagado; N diz o protocolo), espera 10 s no escuro (recuperação + basal) e
+# roda o protocolo (t = 0 no acendimento do 1º passo). A sincronia é óptica:
+# o programa vê os LEDs pelo brilho das próprias câmeras dos olhos.
+
+LED_SCEN = ("OD", "OE", "ambos", "escuro")           # os quatro cenários
+LED_SCEN_NAMES = {"OD": "Luz em OD", "OE": "Luz em OE", "ambos": "Ambos acesos", "escuro": "Ambos apagados"}
+LED_LIT = {"OD": ("OD",), "OE": ("OE",), "ambos": EYES, "escuro": ()}
+LED_PROTOCOLS = {     # nº de flashes do código -> protocolo
+    4: {"key": "completo", "nome": "Protocolo completo (39 s)", "curto": "Completo · 4 flashes",
+        "passos": (("OD", 1), ("OE", 1), ("OD", 1), ("OE", 1), ("escuro", 5), ("OD", 8), ("OE", 8),
+                   ("ambos", 5), ("escuro", 5), ("OD", 1), ("OE", 1), ("OD", 1), ("OE", 1))},
+    2: {"key": "1s", "nome": "Trials de 1 s: OD, OE, OD, OE", "curto": "1 s · 2 flashes",
+        "passos": (("OD", 1), ("OE", 1), ("OD", 1), ("OE", 1))},
+    3: {"key": "8s", "nome": "Trials de 8 s: OD, OE", "curto": "8 s · 3 flashes",
+        "passos": (("OD", 8), ("OE", 8))},
+}
+LED_ORDER = (4, 2, 3)        # ordem dos protocolos na tela
+LED_BASAL_S = 10.0           # escuro entre o código e o 1º passo
+LED_PULSE_MAX_S = 0.25       # pulso do código: 100 ms (folga para a cadência das câmeras)
+LED_GAP_MAX_S = 0.40         # apagado entre pulsos do código: 150 ms
+LED_CODE_END_S = 1.0         # escuro que fecha o código
+LED_ON_DELTA = 8.0           # LED aceso: luz (pontos %) acima do fundo do último 1 s
+LED_EDGE = 6.0               # degrau mínimo de luz (pontos %) para aceitar a troca de etapa
+LED_EDGE_PRE, LED_EDGE_POST = 0.2, 0.15   # janelas (s) antes/depois de uma troca
+LED_REG_S = 0.1              # registro: últimos 0,1 s de cada etapa
+LED_REG_WIDEN = (0.3, 0.5)   # sem medida válida nos 0,1 s (piscada): janela maior
+LED_BUFFER_S = 15.0          # buffer circular enquanto armado
+LED_FRAMES_S = 2.5           # quadros guardados para as fotos dos registros
+LED_TAIL_S = 1.0             # gravação depois do último passo
+LED_T0_WIN = (8.5, 12.0)     # onde procurar o 1º passo depois do código (relógio do ATtiny ±10 %)
+LED_SCALE_LIM = (0.9, 1.1)
+LED_SCEN_RGB = {"OD": (219, 230, 254), "OE": (254, 226, 205), "ambos": (233, 220, 252), "escuro": (229, 231, 235)}
+
+
+def _led_steps(n: int) -> list:
+    """Etapas de um protocolo: a basal (k = 0) e os passos (k = 1..)."""
+    steps = [{"k": 0, "cenario": "escuro", "dur": LED_BASAL_S, "nome": "Basal (escuro)"}]
+    for k, (s, d) in enumerate(LED_PROTOCOLS[n]["passos"], 1):
+        steps.append({"k": k, "cenario": s, "dur": float(d), "nome": f"{LED_SCEN_NAMES[s]} {d} s"})
+    return steps
+
+
+def _mean_sd(vals):
+    if not vals:
+        return None, None
+    a = np.asarray(vals, float)
+    return float(a.mean()), (float(a.std(ddof=1)) if len(a) > 1 else None)
+
+
+class LedExam(PupilExam):
+    """Modo LED: armado ("prontidão"), espera o código de flashes de um dos
+    protocolos marcados e registra a prova inteira.
+
+    armado    buffer circular (LED_BUFFER_S) de pupila e luz; um detector
+              procura pulsos curtos SIMULTÂNEOS nas duas câmeras; > 1 s de
+              escuro fecha o código e o nº de pulsos diz o protocolo (≥ 2:
+              um toque isolado no botão não dispara nada).
+    basal     10 s de escuro; o 1º passo (sempre OD) marca t = 0.
+    protocolo cada troca de etapa é achada pelo degrau de luz esperado
+              (sobe/desce em cada olho) perto do tempo previsto pela tabela,
+              corrigindo a escala do relógio do estimulador. Degrau que não
+              aparece = execução abortada (botão) ou ruído: a prova termina e
+              as etapas dali em diante não valem.
+    fim       nos últimos 0,1 s de cada etapa: registro da pupila dos dois
+              olhos (mediana das medidas válidas), da luz de cada lado e do
+              tempo, com a foto de cada olho.
+
+    `ignore_abort`: degrau que não aparece NÃO termina a prova; a troca fica no
+    tempo previsto pela tabela (etapa marcada "não conferida pela luz") e a
+    prova segue até o fim. Para quando a exposição automática da câmera
+    apaga os degraus de luz (o botão do estimulador deixa de abortar aqui;
+    use Desarmar).
+
+    A luz vem de TODOS os quadros das câmeras (add_light, listener da câmera);
+    a pupila, dos monitores (add)."""
+
+    def __init__(self, protocols=LED_ORDER, ignore_abort=False):
+        super().__init__("led")
+        self.allowed = set(protocols)
+        self.ignore_abort = ignore_abort
+        self.state = "armado"
+        self.frames = {e: deque() for e in EYES}     # (t, Frame, leitura) válidos recentes: fotos
+        self._ix = {e: 0 for e in EYES}              # próxima amostra de luz a passar pelo detector
+        self._on_e = {e: False for e in EYES}
+        self._on, self._t_on = False, 0.0
+        self.pulses: list = []                       # (t_on, t_off) do código em andamento
+        self.manual_since = None                     # LEDs acesos (botão no modo manual)
+        self.code = None                             # {"n", "pulsos"}
+        self.n = None
+        self.steps: list = []
+        self.t_proto = None                          # t = 0 do protocolo (relógio interno)
+        self.bounds: list = []                       # fim de cada passo achado (k = 1..)
+        self.scale = 1.0
+        self.abort = None                            # motivo, se a prova não foi até o fim
+        self.regs: dict = {}                         # k -> {"t", "luzes", OD: rec, OE: rec}
+        self._reg_due: list = []                     # (k, t do fim) à espera do filtro
+        self._finish_at = None
+        self.events = deque()                        # (tipo, dado) para a tela
+
+    # -- entradas ---------------------------------------------------------
+    def add(self, eye: str, fr: Frame, rd: PupilReading | None):
+        if self.t_end is not None:
+            return
+        t = fr.t - self.t0
+        with self.lock:
+            if self.t_end is not None:
+                return
+            if rd is not None and rd.conf >= self.MIN_CONF:
+                self._mm[eye].append((t, rd.mm))
+                self._pending[eye].append((t, fr, rd))
+            self._advance(eye, t)
+
+    def add_light(self, eye: str, fr: Frame):
+        if self.t_end is not None:
+            return
+        lum = frame_light(fr.img)
+        with self.lock:
+            if self.t_end is None:
+                self.light[eye].append((fr.t - self.t0, lum))
+
+    def _on_valid(self, eye, t, fr, rd, lum):
+        q = self.frames[eye]
+        q.append((t, Frame(fr.img, fr.t, fr.t_drv, fr.n), rd))
+        while q and q[0][0] < t - LED_FRAMES_S:
+            q.popleft()
+
+    # -- luz --------------------------------------------------------------
+    def _win(self, eye, a, b) -> list:
+        L = self.light[eye]
+        i = bisect.bisect_left(L, a, key=lambda p: p[0])
+        j = bisect.bisect_left(L, b, key=lambda p: p[0])
+        return [v for _, v in L[i:j]]
+
+    def _mean_light(self, eye, a, b):
+        v = self._win(eye, a, b)
+        return float(np.mean(v)) if v else None
+
+    def _latest(self):
+        """Até onde há luz das câmeras que estão mandando quadros."""
+        ts = [self.light[e][-1][0] for e in EYES if self.light[e]]
+        if not ts:
+            return None
+        live = [t for t in ts if t > max(ts) - 1.0]  # câmera parada não segura o relógio
+        return min(live)
+
+    # -- detector do código -----------------------------------------------
+    def _detect_code(self):
+        # funde as duas câmeras em ordem de tempo; LED aceso num olho = luz
+        # acima do fundo (percentil 30 do último 1 s) por LED_ON_DELTA
+        new = sorted((self.light[e][i][0], e, i) for e in EYES for i in range(self._ix[e], len(self.light[e])))
+        for t, e, i in new:
+            self._ix[e] = i + 1
+            base = self._win(e, t - 1.0, t - 0.3)
+            if len(base) < 4:
+                continue
+            thr = float(np.percentile(base, 30)) + LED_ON_DELTA
+            v = self.light[e][i][1]
+            self._on_e[e] = v > thr if not self._on_e[e] else v > thr - LED_ON_DELTA / 2
+            seen = [x for x in EYES if self.light[x] and self.light[x][-1][0] > t - 0.3]
+            fused = bool(seen) and all(self._on_e[x] for x in seen) and len(seen) == len(EYES)
+            if fused and not self._on:
+                self._on, self._t_on = True, t
+            elif not fused and self._on:
+                self._on = False
+                d = t - self._t_on
+                if d <= LED_PULSE_MAX_S:
+                    if self.pulses and self._t_on - self.pulses[-1][1] > LED_GAP_MAX_S:
+                        self.pulses = []
+                    self.pulses.append((self._t_on, t))
+                else:
+                    self.pulses = []
+                    if d >= 1.0:
+                        self.events.append(("manual", d))
+            self.manual_since = self._t_on if self._on and t - self._t_on > LED_PULSE_MAX_S else None
+        now = self._latest()
+        if self.pulses and not self._on and now is not None and now - self.pulses[-1][1] > LED_CODE_END_S:
+            n, pulses = len(self.pulses), self.pulses
+            self.pulses = []
+            if n < 2:
+                return
+            if n not in LED_PROTOCOLS:
+                self.events.append(("desconhecido", n))
+            elif n not in self.allowed:
+                self.events.append(("ignorado", n))
+            else:
+                self.n, self.code = n, {"n": n, "pulsos": pulses}
+                self.steps = _led_steps(n)
+                self.state = "basal"
+                self._trim(pulses[0][0] - 1.0)
+                self.events.append(("codigo", n))
+                self.changed += 1
+
+    def _trim(self, cut):
+        for e in EYES:
+            k = bisect.bisect_left(self.light[e], cut, key=lambda p: p[0])
+            if k:
+                del self.light[e][:k]
+                self._ix[e] = max(0, self._ix[e] - k)
+            k = bisect.bisect_left(self.series[e], cut, key=lambda p: p[0])
+            if k:
+                del self.series[e][:k]
+
+    # -- trocas de etapa --------------------------------------------------
+    def _edge(self, changes: dict, lo: float, hi: float, now: float):
+        """Primeiro instante em [lo, hi] em que a luz de cada olho de
+        `changes` (olho -> +1 sobe / -1 desce) dá um degrau ≥ LED_EDGE.
+        Devolve (t, degraus), "cedo" se ainda não dá para decidir, ou None."""
+        ref = next(iter(changes))
+        L = self.light[ref]
+        i = bisect.bisect_left(L, lo, key=lambda p: p[0])
+        best = None
+        for c, _ in L[i:]:
+            if c > hi or c + LED_EDGE_POST > now:
+                break
+            steps = {}
+            for x, sg in changes.items():
+                pre, post = self._win(x, c - LED_EDGE_PRE, c), self._win(x, c, c + LED_EDGE_POST)
+                if len(pre) < 2 or len(post) < 2:
+                    steps = None
+                    break
+                steps[x] = float(np.mean(post) - np.mean(pre))
+            if steps is None:
+                continue
+            score = min(sg * steps[x] for x, sg in changes.items())
+            if best is not None and c > best[0] + 0.2:
+                break
+            if score >= LED_EDGE and (best is None or score > best[2]):
+                best = (c, steps, score)
+        if best is not None and (best[0] + 0.2 + LED_EDGE_POST <= now or now >= hi + LED_EDGE_POST):
+            # as câmeras não são sincronizadas: a troca vale a partir do 1º
+            # quadro mudado em QUALQUER olho (o registro termina antes dele)
+            c0 = best[0]
+            for x, sg in changes.items():
+                cand = []
+                for c in (t for t, _ in self.light[x] if abs(t - best[0]) <= 0.1):
+                    pre, post = self._win(x, c - LED_EDGE_PRE, c), self._win(x, c, c + LED_EDGE_POST)
+                    if pre and post:
+                        cand.append((sg * (np.mean(post) - np.mean(pre)), c))
+                if cand:
+                    c0 = min(c0, max(cand)[1])
+            return c0, best[1]
+        if now < hi + LED_EDGE_POST:
+            return "cedo"
+        return None
+
+    @staticmethod
+    def _changes(a: str, b: str | None) -> dict:
+        la, lb = set(LED_LIT[a]), set(LED_LIT[b]) if b else set()
+        return {x: (1 if x in lb else -1) for x in EYES if (x in la) != (x in lb)}
+
+    def _track(self, now):
+        if self.state == "basal":
+            off = self.code["pulsos"][-1][1]
+            r = self._edge({"OD": 1}, off + LED_T0_WIN[0], off + LED_T0_WIN[1], now)
+            if r is None and self.ignore_abort:        # sem degrau: t = 0 no tempo previsto
+                r = (off + 0.15 + LED_BASAL_S, None)
+                self.steps[0]["fim_previsto"] = True
+            if r is None:
+                self._abort("o 1º passo (luz em OD) não apareceu depois do código")
+            elif r != "cedo":
+                self.t_proto = r[0]
+                if r[1] is not None:
+                    self.scale = min(LED_SCALE_LIM[1], max(LED_SCALE_LIM[0], (r[0] - off) / LED_BASAL_S))
+                self.steps[0]["ini"], self.steps[0]["fim"] = off, r[0]
+                self.steps[0]["degraus"] = r[1]
+                self._reg_due.append((0, r[0]))
+                self.state = "protocolo"
+                self.events.append(("inicio", self.n))
+                self.changed += 1
+        while self.state == "protocolo":
+            k = len(self.bounds) + 1                       # passo cujo fim procuramos
+            st = self.steps[k]
+            prev = self.t_proto if k == 1 else self.bounds[-1]
+            st.setdefault("ini", prev)
+            nxt = self.steps[k + 1]["cenario"] if k + 1 < len(self.steps) else None
+            P = prev + st["dur"] * self.scale
+            tol = max(0.35, 0.08 * st["dur"])
+            r = self._edge(self._changes(st["cenario"], nxt), P - tol, P + tol, now)
+            if r == "cedo":
+                break
+            if r is None and self.ignore_abort:        # sem degrau: fim no tempo previsto
+                r = (P, None)
+                st["fim_previsto"] = True
+            if r is None:
+                self._abort(f"a troca no fim da etapa {k} ({st['nome']}) não apareceu: "
+                            f"execução interrompida no botão ou falha na leitura da luz")
+                break
+            st["fim"], st["degraus"] = r[0], r[1]
+            self.bounds.append(r[0])
+            nominal = sum(s["dur"] for s in self.steps[1:k + 1])
+            if nominal >= 2 and r[1] is not None:
+                self.scale = min(LED_SCALE_LIM[1], max(LED_SCALE_LIM[0], (r[0] - self.t_proto) / nominal))
+            self._reg_due.append((k, r[0]))
+            self.changed += 1
+            if k == len(self.steps) - 1:
+                self.state = "fim"
+                self._finish_at = r[0] + LED_TAIL_S
+
+    def _abort(self, why):
+        self.abort = why
+        self.state = "fim"
+        self._finish_at = -math.inf
+        self.events.append(("abortado", why))
+
+    # -- registros (últimos 0,1 s de cada etapa) ---------------------------
+    def _registro(self, k, b):
+        rec = {"t": b, "luzes": {x: self._mean_light(x, b - LED_REG_S, b) for x in EYES}}
+        for e in EYES:
+            rec[e] = None
+            for w in (LED_REG_S,) + LED_REG_WIDEN:
+                v = [x for x in self.frames[e] if b - w <= x[0] < b]
+                if v:
+                    med = float(np.median([x[2].mm for x in v]))
+                    t_, fr_, rd_ = min(v, key=lambda x: abs(x[2].mm - med))
+                    rec[e] = {"mm": med, "ratio": med / HVID_MM, "t": t_, "n": len(v), "janela_s": w,
+                              "frame": fr_, "reading": rd_}
+                    break
+        self.regs[k] = rec
+        self.changed += 1
+
+    def _due_regs(self, now, final=False):
+        keep = []
+        for k, b in self._reg_due:
+            ready = final or (now is not None and now >= b + HAMPEL_HALF_S + 0.2 and
+                              all(not self._pending[e] or self._pending[e][0][0] >= b for e in EYES))
+            if ready:
+                self._registro(k, b)
+            else:
+                keep.append((k, b))
+        self._reg_due = keep
+
+    # -- laço (chamado pela tela) -------------------------------------------
+    def poll(self) -> list:
+        """Avança o detector e a prova; devolve os eventos novos."""
+        with self.lock:
+            if self.t_end is None:
+                now = self._latest()
+                if self.state == "armado":
+                    self._detect_code()
+                    if self.state == "armado" and now is not None:
+                        self._trim(now - LED_BUFFER_S)
+                if now is not None and self.state in ("basal", "protocolo"):
+                    self._track(now)
+                self._due_regs(now)
+                if self.state == "fim" and now is not None and now >= self._finish_at:
+                    self.events.append(("fim", self.abort))
+            ev = list(self.events)
+            self.events.clear()
+        if any(k == "fim" for k, _ in ev):
+            self.finish()
+        return ev
+
+    def stop(self, why="interrompido pelo operador"):
+        """Desarmar: se havia prova em andamento, ela termina abortada."""
+        with self.lock:
+            if self.state in ("basal", "protocolo"):
+                self.abort = why
+            self.state = "fim"
+        self.finish()
+
+    def finish(self):
+        super().finish()
+        with self.lock:
+            self._due_regs(None, final=True)
+
+    @property
+    def running(self) -> bool:
+        return self.t_end is None and self.state in ("basal", "protocolo", "fim")
+
+    @property
+    def valid(self) -> bool:
+        """Há o que salvar: o protocolo começou."""
+        return self.t_proto is not None
+
+    def status(self) -> dict:
+        """Para a tela: estado, etapa atual e tempo no relógio do protocolo."""
+        with self.lock:
+            now = self._latest()
+            z = self.t_proto
+            st = {"state": self.state, "n": self.n, "manual": self.manual_since is not None,
+                  "pulsos": len(self.pulses), "abort": self.abort}
+            if self.state == "basal" and self.code:
+                st["t"] = None if now is None else now - (self.code["pulsos"][-1][1] + LED_BASAL_S)
+            elif z is not None and now is not None:
+                st["t"] = now - z
+                k = min(len(self.bounds) + 1, len(self.steps) - 1)
+                st["etapa"] = (k, len(self.steps) - 1, self.steps[k]["nome"])
+            return st
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            if self.t_proto is not None:
+                z = self.t_proto
+            elif self.code:
+                z = self.code["pulsos"][-1][1] + LED_BASAL_S
+            else:
+                z = self._latest() or 0.0
+            sh = lambda v: None if v is None else v - z
+            series = {e: [(p[0] - z,) + tuple(p[1:]) for p in v] for e, v in self.series.items()}
+            light = {e: [(t - z, v) for t, v in L] for e, L in self.light.items()}
+            n_ok = len(self.bounds) if self.abort else len(self.steps) - 1
+            steps = []
+            for s in self.steps:
+                d = dict(s, ini=sh(s.get("ini")), fim=sh(s.get("fim")))
+                d["valida"] = self.t_proto is not None and s["k"] <= n_ok and s.get("fim") is not None
+                steps.append(d)
+            regs = {}
+            for k, r in self.regs.items():
+                rr = dict(r, t=r["t"] - z)
+                for e in EYES:
+                    if r[e]:
+                        rr[e] = dict(r[e], t=r[e]["t"] - z)
+                regs[k] = rr
+            code = None
+            if self.code:
+                code = {"n": self.code["n"], "pulsos": [(a - z, b - z) for a, b in self.code["pulsos"]]}
+            t_end = (self.t_end or time.monotonic()) - self.t0
+            return {"mode": "led", "series": series, "light": light, "extremes": {e: {} for e in EYES},
+                    "protocolo": self.n, "codigo": code, "etapas": steps, "registros": regs,
+                    "escala_relogio": self.scale, "abortado": self.abort, "estado": self.state,
+                    "ignorar_aborto": self.ignore_abort,
+                    "t_fim": t_end - z, "duracao": t_end - z if self.t_proto is not None else self.duration}
+
+
+def led_stats(snap: dict) -> dict:
+    """Média e desvio-padrão da pupila de cada olho em cada cenário (OD, OE,
+    ambos acesos, ambos apagados), só nas etapas válidas:
+      linha do tempo   todas as medidas válidas dentro das etapas do cenário
+      fim das etapas   os registros (últimos 0,1 s de cada etapa)
+    e a luz média de cada lado nas etapas do cenário."""
+    out = {}
+    steps = [p for p in snap.get("etapas", []) if p["valida"]]
+    for s in LED_SCEN:
+        ss = [p for p in steps if p["cenario"] == s]
+        row = {"etapas": len(ss), "olhos": {}, "luz": {}}
+        for e in EYES:
+            vals = [p[1] for p in snap["series"].get(e, []) if p[6] and any(q["ini"] <= p[0] < q["fim"] for q in ss)]
+            regs = [snap["registros"][q["k"]][e]["mm"] for q in ss
+                    if q["k"] in snap["registros"] and snap["registros"][q["k"]].get(e)]
+            m, sd = _mean_sd(vals)
+            rm, rsd = _mean_sd(regs)
+            row["olhos"][e] = {"media_mm": m, "dp_mm": sd, "n": len(vals),
+                               "registros_media_mm": rm, "registros_dp_mm": rsd, "registros_n": len(regs)}
+            lums = [v for t, v in snap["light"].get(e, []) if any(q["ini"] <= t < q["fim"] for q in ss)]
+            row["luz"][e] = float(np.mean(lums)) if lums else None
+        out[s] = row
+    return out
+
+
+def _fmt_ms(m, sd, n=None):
+    if m is None:
+        return "—"
+    txt = f"{m:.2f}" + (f" ± {sd:.2f}" if sd is not None else "")
+    return txt + (f"  (n {n})" if n is not None else "")
+
+
+def compose_led_report(snap: dict, info: dict) -> Image.Image:
+    """Página do modo LED: tabela dos 4 cenários (média ± DP de cada olho),
+    o gráfico com as etapas e o registro de cada etapa com as fotos."""
+    stats = led_stats(snap)
+    steps, regs = snap["etapas"], snap["registros"]
+    prot = LED_PROTOCOLS.get(snap.get("protocolo"), {})
+    sample = next((r[e]["frame"].img for r in regs.values() for e in EYES if r.get(e)), None)
+    ar = (sample.shape[1] / sample.shape[0]) if sample is not None else 4 / 3
+    W, margin, pad, gap = 1400, 44, 18, 14
+    ink, muted, card, warn = (17, 24, 39), (107, 114, 128), (243, 245, 248), (180, 83, 9)
+    f_title, f_h, f_b, f_s, f_tag = load_font(30, True), load_font(18, True), load_font(15), load_font(13), load_font(12, True)
+    f_bb = load_font(15, True)
+    ncol = 4
+    cw = (W - 2 * margin - (ncol - 1) * gap) // ncol
+    tw_ = (cw - 2 * 12 - 8) // 2
+    th_ = int(round(tw_ / ar))
+    ch = 12 + 22 + 20 + th_ + 8 + 40 + 12
+    nrows = max(1, math.ceil(len(steps) / ncol))
+    header_h, table_h, chart_h, footer_h = 132, 2 * pad + 34 + 30 + 4 * 30, 330, 54
+    warn_h = 0
+    dd = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    warn_lines = []
+    if snap.get("abortado"):
+        warn_lines = _wrap(dd, "⚠ Prova incompleta: " + snap["abortado"] + ". Só as etapas conferidas entram "
+                           "nos cálculos.", f_b, W - 2 * margin - 2 * pad)
+    blind = [str(p["k"]) for p in steps if p.get("fim_previsto")]
+    if blind:
+        warn_lines += _wrap(dd, "⚠ Aborto ignorado: a troca de luz no fim da(s) etapa(s) " + ", ".join(blind) +
+                            " não foi vista; usado o tempo previsto pela tabela do protocolo.", f_b,
+                            W - 2 * margin - 2 * pad)
+    if warn_lines:
+        warn_h = 2 * pad + 22 * len(warn_lines) + 16
+    regs_h = 50 + nrows * (ch + gap)
+    H = header_h + warn_h + table_h + 24 + chart_h + 24 + regs_h + footer_h + margin // 2
+    im = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(im)
+
+    d.text((margin, 34), PUPIL_TITLES["led"], font=f_title, fill=ink)
+    sub = (f"{prot.get('nome', '—')} · código de {snap.get('protocolo')} flashes · estimulador LED no headset · "
+           f"OD à esquerda · mm estimado com íris de {HVID_MM} mm · luz = brilho relativo de cada câmera")
+    d.text((margin, 78), sub, font=f_s, fill=muted)
+    right = [f"Paciente: {info.get('paciente') or '—'}", info.get("data", "")]
+    for k, line in enumerate(right):
+        tw = d.textlength(line, font=f_h if k == 0 else f_b)
+        d.text((W - margin - tw, 34 + 28 * k), line, font=f_h if k == 0 else f_b, fill=ink if k == 0 else muted)
+    d.line((margin, header_h - 18, W - margin, header_h - 18), fill=(226, 230, 236), width=2)
+    y = header_h
+    if warn_lines:
+        d.rounded_rectangle((margin, y, W - margin, y + warn_h - 16), radius=14, fill=(254, 243, 199))
+        for i, ln in enumerate(warn_lines):
+            d.text((margin + pad, y + pad + 22 * i), ln, font=f_b, fill=warn)
+        y += warn_h
+
+    # tabela dos cenários
+    d.rounded_rectangle((margin, y, W - margin, y + table_h), radius=14, fill=card)
+    d.text((margin + pad, y + pad - 2), "Pupila por cenário · média ± desvio-padrão (mm)", font=f_h, fill=ink)
+    cols = [("Cenário", 0), ("Etapas", 190), ("OD · linha do tempo", 260), ("OD · fim das etapas", 470),
+            ("OE · linha do tempo", 680), ("OE · fim das etapas", 890), ("Luz OD / OE", 1100)]
+    tx, ty = margin + pad, y + pad + 34
+    for name, dx in cols:
+        d.text((tx + dx, ty), name, font=f_tag, fill=muted)
+    for i, s in enumerate(LED_SCEN):
+        row, yy = stats[s], ty + 30 + 30 * i
+        d.rectangle((tx - 6, yy - 4, tx + 10, yy + 18), fill=LED_SCEN_RGB[s])
+        d.text((tx + 16, yy), LED_SCEN_NAMES[s], font=f_bb, fill=ink)
+        d.text((tx + 190, yy), str(row["etapas"]), font=f_b, fill=ink)
+        for j, e in enumerate(EYES):
+            o = row["olhos"][e]
+            d.text((tx + 260 + 420 * j, yy), _fmt_ms(o["media_mm"], o["dp_mm"], o["n"] or None), font=f_b,
+                   fill=EYE_RGB[e] if o["media_mm"] is not None else muted)
+            d.text((tx + 470 + 420 * j, yy), _fmt_ms(o["registros_media_mm"], o["registros_dp_mm"],
+                                                     o["registros_n"] or None), font=f_b, fill=ink)
+        lz = row["luz"]
+        d.text((tx + 1100, yy), " / ".join("—" if lz[e] is None else f"{lz[e]:.0f}%" for e in EYES), font=f_b,
+               fill=ink)
+    y += table_h + 24
+
+    d.rounded_rectangle((margin, y, W - margin, y + chart_h), radius=14, fill=card)
+    d.text((margin + pad, y + pad - 2), "Diâmetro e luz ao longo da prova · faixas = etapas (t = 0 no 1º passo)",
+           font=f_h, fill=ink)
+    _pupil_chart(d, (margin + pad, y + 50, W - margin - pad, y + chart_h - 8), snap, (f_s, f_tag))
+    y += chart_h + 24
+
+    d.text((margin, y), f"Registro no fim de cada etapa (últimos {LED_REG_S * 1000:.0f} ms)", font=f_h, fill=ink)
+    y += 36
+    for i, p in enumerate(steps):
+        cx, cy = margin + (i % ncol) * (cw + gap), y + (i // ncol) * (ch + gap)
+        d.rounded_rectangle((cx, cy, cx + cw, cy + ch), radius=12, fill=LED_SCEN_RGB[p["cenario"]] if p["valida"]
+                            else card)
+        d.text((cx + 12, cy + 10), f"{p['k']}. {p['nome']}", font=f_bb, fill=ink if p["valida"] else muted)
+        when = "não conferida" if not p["valida"] else f"{p['ini']:.1f} → {p['fim']:.1f} s"
+        if p["valida"] and p.get("fim_previsto"):
+            when += " · fim previsto"
+        d.text((cx + 12, cy + 32), when, font=f_s, fill=muted)
+        r = regs.get(p["k"], {})
+        for j, e in enumerate(EYES):
+            ix, iy = cx + 12 + j * (tw_ + 8), cy + 54
+            rec = r.get(e) if p["valida"] else None
+            if rec is None:
+                d.rounded_rectangle((ix, iy, ix + tw_, iy + th_), radius=6, fill=(225, 228, 233))
+                d.text((ix + 8, iy + th_ / 2 - 8), "sem medida", font=f_s, fill=muted)
+            else:
+                im.paste(_fit(draw_pupil(rec["frame"].img.copy(), rec["reading"], label=False), tw_, th_), (ix, iy))
+            d.text((ix, iy + th_ + 6), f"{e} " + ("--" if rec is None else f"{rec['mm']:.2f} mm"), font=f_bb,
+                   fill=EYE_RGB[e])
+            lz = r.get("luzes", {}).get(e)
+            d.text((ix, iy + th_ + 24), "luz " + ("--" if lz is None else f"{lz:.0f}%"), font=f_s, fill=muted)
+
+    tech = "  ·  ".join(info.get("tecnico", []))
+    d.text((margin, H - footer_h + 8), tech, font=f_s, fill=muted)
+    d.text((margin, H - footer_h + 28),
+           f"OculoDiag {VERSION} · gerado em {datetime.now():%d/%m/%Y %H:%M} · linha do tempo a cada 0,1 s em "
+           f"linha_do_tempo.csv · etapas.csv · cenarios.csv · medidas quadro a quadro em pupila.csv e luz.csv",
+           font=f_s, fill=muted)
+    return im
+
+
+def save_led_exam(folder: Path, snap: dict, info: dict) -> dict:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "imagens").mkdir(exist_ok=True)
+    prot = LED_PROTOCOLS[snap["protocolo"]]
+    stats = led_stats(snap)
+    r2 = lambda v, n=2: None if v is None else round(v, n)
+    meta = {"programa": f"OculoDiag {VERSION}", "exame": "led", "paciente": info.get("paciente"),
+            "data": info.get("data"), "protocolo": {"codigo_flashes": snap["protocolo"], "chave": prot["key"],
+                                                    "nome": prot["nome"]},
+            "completo": not snap.get("abortado"), "abortado": snap.get("abortado"),
+            "escala_relogio_estimulador": round(snap["escala_relogio"], 4),
+            "ignorar_aborto": snap.get("ignorar_aborto", False),
+            "tempo": "t = 0 no acendimento do 1º passo (tempos negativos: código e basal)",
+            "vista": "examinador (OD à esquerda)",
+            "regua": f"mm = (diâmetro pupila / diâmetro íris) × {HVID_MM} mm",
+            "registro": f"mediana das medidas válidas nos últimos {LED_REG_S} s de cada etapa (sem medida: "
+                        f"janela de {' ou '.join(str(w) for w in LED_REG_WIDEN)} s), foto = quadro mais perto "
+                        f"da mediana",
+            "codigo": snap.get("codigo"), "etapas": [], "cenarios": {}}
+    with open(folder / "etapas.csv", "w", encoding="utf-8") as f:
+        f.write("etapa,nome,cenario,duracao_nominal_s,inicio_s,fim_s,valida,fim_visto_pela_luz,t_registro_s,"
+                "luz_OD_pct,luz_OE_pct,"
+                "OD_mm,OD_razao,OD_medidas,OD_janela_s,OE_mm,OE_razao,OE_medidas,OE_janela_s,foto_OD,foto_OE\n")
+        for p in snap["etapas"]:
+            r = snap["registros"].get(p["k"], {}) if p["valida"] else {}
+            ent = {"etapa": p["k"], "nome": p["nome"], "cenario": p["cenario"], "duracao_nominal_s": p["dur"],
+                   "inicio_s": r2(p.get("ini"), 3), "fim_s": r2(p.get("fim"), 3), "valida": p["valida"],
+                   "fim_visto_pela_luz": not p.get("fim_previsto", False),
+                   "t_registro_s": r2(r.get("t"), 3),
+                   "luz_pct": {x: r2(v, 1) for x, v in r.get("luzes", {}).items()}, "olhos": {}}
+            cells = {}
+            for e in EYES:
+                rec = r.get(e)
+                if rec is None:
+                    ent["olhos"][e] = None
+                    cells[e] = ["", "", "", "", ""]
+                    continue
+                base = f"imagens/etapa_{p['k']:02d}_{p['cenario']}_{e}"
+                cv2.imwrite(str(folder / f"{base}.png"), rec["frame"].img)
+                cv2.imwrite(str(folder / f"{base}_marcada.png"), draw_pupil(rec["frame"].img.copy(), rec["reading"]))
+                rd = rec["reading"]
+                ent["olhos"][e] = {"mm_estimado": r2(rec["mm"]), "razao_pupila_iris": r2(rec["ratio"], 4),
+                                   "medidas": rec["n"], "janela_s": rec["janela_s"], "t_foto_s": r2(rec["t"], 3),
+                                   "pupila_diam_px": r2(2 * rd.r), "iris_diam_px": r2(2 * rd.iris[2]),
+                                   "imagem": f"{base}.png", "imagem_marcada": f"{base}_marcada.png"}
+                cells[e] = [f"{rec['mm']:.2f}", f"{rec['ratio']:.4f}", str(rec["n"]), f"{rec['janela_s']}",
+                            f"{base}.png"]
+            meta["etapas"].append(ent)
+            lz = r.get("luzes", {})
+            row = [p["k"], f'"{p["nome"]}"', p["cenario"], f"{p['dur']:g}",
+                   "" if p.get("ini") is None else f"{p['ini']:.3f}", "" if p.get("fim") is None else f"{p['fim']:.3f}",
+                   int(p["valida"]), int(not p.get("fim_previsto", False)),
+                   "" if r.get("t") is None else f"{r['t']:.3f}"]
+            row += ["" if lz.get(x) is None else f"{lz[x]:.1f}" for x in EYES]
+            row += cells["OD"][:4] + cells["OE"][:4] + [cells["OD"][4], cells["OE"][4]]
+            f.write(",".join(str(c) for c in row) + "\n")
+    with open(folder / "cenarios.csv", "w", encoding="utf-8") as f:
+        f.write("cenario,olho,etapas_validas,media_mm,dp_mm,medidas,registros_media_mm,registros_dp_mm,registros,"
+                "luz_media_pct\n")
+        for s in LED_SCEN:
+            row = stats[s]
+            meta["cenarios"][s] = {"nome": LED_SCEN_NAMES[s], "etapas_validas": row["etapas"], "olhos": {}}
+            for e in EYES:
+                o = row["olhos"][e]
+                meta["cenarios"][s]["olhos"][e] = {
+                    "linha_do_tempo": {"media_mm": r2(o["media_mm"]), "dp_mm": r2(o["dp_mm"]), "medidas": o["n"]},
+                    "fim_das_etapas": {"media_mm": r2(o["registros_media_mm"]), "dp_mm": r2(o["registros_dp_mm"]),
+                                       "registros": o["registros_n"]},
+                    "luz_media_pct": r2(row["luz"][e], 1)}
+                fm = lambda v, n=3: "" if v is None else f"{v:.{n}f}"
+                f.write(f"{s},{e},{row['etapas']},{fm(o['media_mm'])},{fm(o['dp_mm'])},{o['n']},"
+                        f"{fm(o['registros_media_mm'])},{fm(o['registros_dp_mm'])},{o['registros_n']},"
+                        f"{fm(row['luz'][e], 1)}\n")
+    meta["cenarios_calculo"] = ("linha do tempo: todas as medidas válidas dentro das etapas conferidas de cada "
+                                "cenário (a basal conta como ambos apagados); fim das etapas: os registros")
+    # linha do tempo a cada 0,1 s
+    steps = [p for p in snap["etapas"] if p.get("ini") is not None]
+    ts = [p[0] for e in EYES for p in snap["series"].get(e, [])] + [t for e in EYES for t, _ in snap["light"][e]]
+    with open(folder / "linha_do_tempo.csv", "w", encoding="utf-8") as f:
+        f.write("t_s,etapa,cenario,valida,OD_mm,OE_mm,luz_OD_pct,luz_OE_pct\n")
+        if ts:
+            b0, b1 = math.floor(min(ts) * 10), math.ceil(max(ts) * 10)
+            mm = {e: {} for e in EYES}
+            lz = {e: {} for e in EYES}
+            for e in EYES:
+                for p in snap["series"].get(e, []):
+                    if p[6]:
+                        mm[e].setdefault(math.floor(p[0] * 10), []).append(p[1])
+                for t, v in snap["light"][e]:
+                    lz[e].setdefault(math.floor(t * 10), []).append(v)
+            for b in range(b0, b1):
+                t = b / 10
+                p = next((q for q in steps if q["ini"] <= t < (q["fim"] if q.get("fim") is not None else math.inf)),
+                         None)
+                row = [f"{t:.1f}", "" if p is None else p["k"], "codigo" if p is None and t < 0 else
+                       ("" if p is None else p["cenario"]), "" if p is None else int(p["valida"])]
+                row += ["" if not mm[e].get(b) else f"{float(np.median(mm[e][b])):.2f}" for e in EYES]
+                row += ["" if not lz[e].get(b) else f"{float(np.mean(lz[e][b])):.1f}" for e in EYES]
+                f.write(",".join(str(c) for c in row) + "\n")
+    with open(folder / "pupila.csv", "w", encoding="utf-8") as f:
+        f.write("olho,t_s,pupila_mm_estimado,razao_pupila_iris,pupila_diam_px,iris_diam_px,confianca,valida,luz_pct\n")
+        for e in EYES:
+            for t, mm_, ratio, dp, di, conf, ok, lum in snap["series"].get(e, []):
+                f.write(f"{e},{t:.3f},{mm_:.2f},{ratio:.4f},{dp:.2f},{di:.2f},{conf:.2f},{int(ok)},"
+                        f"{'' if lum is None else f'{lum:.1f}'}\n")
+    with open(folder / "luz.csv", "w", encoding="utf-8") as f:
+        f.write("olho,t_s,luz_pct\n")
+        for e in EYES:
+            for t, lum in snap["light"].get(e, []):
+                f.write(f"{e},{t:.3f},{lum:.1f}\n")
+    meta["cameras"] = info.get("cameras", {})
+    report = compose_led_report(snap, info)
+    report.save(folder / "resultado.png")
+    report.save(folder / "resultado.pdf", resolution=150)
+    (folder / "exame.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"png": folder / "resultado.png", "pdf": folder / "resultado.pdf", "pasta": folder}
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -3850,15 +4583,19 @@ if tk is not None:
                 self._update_buttons()
 
     class PupilScreen(Screen):
-        """Pupilometria, dois modos: "luz" (resposta à luz: maior e menor
-        pupila de cada olho) e "dpar" (lanterna alternada em penumbra: pupila
-        com a maior e a menor luz em cada olho, com a luz de cada câmera).
+        """Pupilometria, três modos: "luz" (resposta à luz: maior e menor
+        pupila de cada olho), "dpar" (lanterna alternada em penumbra: pupila
+        com a maior e a menor luz em cada olho, com a luz de cada câmera) e
+        "led" (estimulador LED do headset: "prontidão" espera o código de
+        flashes de um dos protocolos marcados, registra a prova e salva
+        sozinho; continua armada para a próxima).
         Mede os dois olhos ao vivo; durante a avaliação guarda os extremos
         com a foto (trocada sempre que é superada) e salva a página."""
 
         EYE_COLORS = {"OD": "#4c8dff", "OE": "#f59e4b"}
         TW, TH = 132, 88               # miniaturas dos extremos
         LIGHT_COLORS = {"OD": "#2b4a80", "OE": "#7a5530"}
+        LED_BAND = {"OD": "#1c2a44", "OE": "#38291c", "ambos": "#2c2440", "escuro": "#1a2029"}
         GUIDE = {
             "luz": "Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda "
                    "a lanterna em cada olho). O programa guarda o MAIOR e o MENOR diâmetro de cada olho, com a "
@@ -3867,6 +4604,9 @@ if tk is not None:
                     "olho por ~3 s e passe rápido para o outro, 3–4 vezes, sempre à mesma distância e no mesmo "
                     "ângulo. O programa mede a luz em cada olho e guarda a pupila de cada olho com a luz em OD, "
                     "com a luz em OE e com a menor luz.",
+            "led": "Estimulador LED no headset. Marque os protocolos aceitos e clique em PRONTIDÃO; depois aperte o "
+                   "botão do estimulador. Ao ver o código de flashes (2, 3 ou 4) o programa registra a prova: no fim "
+                   "de cada etapa, pupila e luz dos dois olhos com a foto. Cada prova é salva sozinha.",
         }
 
         def __init__(self, parent, app):
@@ -3875,12 +4615,16 @@ if tk is not None:
             self.exam: PupilExam | None = None
             self.mode = "luz"
             self.monitors: dict = {}
-            self.saving = False
+            self.saving = 0                    # gravações em andamento (no LED pode haver mais de uma)
             self.folder: Path | None = None
             self._shown_changed = -1
             self._thumb_photos: dict = {}
             self._chart_of = None
             self._n = 0
+            self.led_sel = set(LED_ORDER)      # protocolos aceitos no modo LED
+            self.led_ignore = False            # ignorar aborto (degrau de luz não visto: usa o tempo previsto)
+            self.light_l: dict = {}            # olho -> (câmera, listener de luz)
+            self.last_snap = None              # última prova LED (mostrada enquanto armado)
 
             guide = tk.Frame(self, bg=C["card"])
             guide.pack(fill="x", padx=20, pady=(16, 12))
@@ -3891,13 +4635,26 @@ if tk is not None:
             self.title_lbl = tk.Label(head, text=PUPIL_TITLES["luz"], font=F["h1"], fg=C["text"], bg=C["card"],
                                       anchor="w")
             self.title_lbl.pack(side="left")
-            self.mode_sel = Segmented(head, [("luz", "Resposta à luz"), ("dpar", "DPAR")], self.set_mode,
-                                      F["small"], height=28)
+            self.mode_sel = Segmented(head, [("luz", "Resposta à luz"), ("dpar", "DPAR"), ("led", "LED")],
+                                      self.set_mode, F["small"], height=28)
             self.mode_sel.pack(side="left", padx=(16, 0))
             self.mode_sel.set("luz")
             self.guide_lbl = tk.Label(txt, text=self.GUIDE["luz"], font=F["small"], fg=C["muted"], bg=C["card"],
                                       anchor="w", justify="left", wraplength=720)
             self.guide_lbl.pack(fill="x", pady=(4, 0))
+            self.led_row = tk.Frame(txt, bg=C["card"])
+            tk.Label(self.led_row, text="Protocolos aceitos:", font=F["small"], fg=C["muted"], bg=C["card"]).pack(
+                side="left")
+            self.led_btns = {}
+            for n in LED_ORDER:
+                b = RoundButton(self.led_row, LED_PROTOCOLS[n]["curto"], lambda n=n: self.toggle_led(n), kind="ghost",
+                                font=F["small"], height=26)
+                b.pack(side="left", padx=(6, 0))
+                b.set_selected(True)
+                self.led_btns[n] = b
+            self.led_ign_btn = RoundButton(self.led_row, "Ignorar aborto (autoexposição)", self.toggle_ignore,
+                                           kind="ghost", font=F["small"], height=26)
+            self.led_ign_btn.pack(side="left", padx=(18, 0))
             stk = tk.Frame(guide, bg=C["card"])
             stk.pack(side="left", padx=12)
             self.state_lbl = tk.Label(stk, text="", font=F["hint"], bg=C["card"], fg=C["muted"], anchor="w")
@@ -3907,7 +4664,7 @@ if tk is not None:
             bf = tk.Frame(guide, bg=C["card"])
             bf.pack(side="right", padx=16)
             w1 = max(F["btn"].measure(t) + F["hint"].measure("Espaço") + 60
-                     for t in ("▶  Iniciar avaliação", "■  Encerrar e salvar"))
+                     for t in ("▶  Iniciar avaliação", "■  Encerrar e salvar", "◉  Prontidão", "■  Desarmar"))
             self.b_start = RoundButton(bf, "▶  Iniciar avaliação", self.start, kind="primary", hint="Espaço",
                                        font=F["btn"], hint_font=F["hint"], height=44, width=w1)
             self.b_stop = RoundButton(bf, "■  Encerrar e salvar", self.stop, kind="success", hint="Espaço",
@@ -3967,6 +4724,11 @@ if tk is not None:
             if ex is not None and ex.t_end is None:
                 ex.add(eye, fr, rd)
 
+        def _on_light(self, eye, fr):
+            ex = self.exam
+            if isinstance(ex, LedExam) and ex.t_end is None:
+                ex.add_light(eye, fr)
+
         def _sync_monitors(self, on: bool):
             for e in EYES:
                 cam = self.app.rig.cams[e]
@@ -3976,6 +4738,18 @@ if tk is not None:
                     self.monitors.pop(e)
                 if on and e not in self.monitors:
                     self.monitors[e] = PupilMonitor(cam, 30, on_reading=lambda fr, rd, e=e: self._on_reading(e, fr, rd))
+                # luz de TODOS os quadros (modo LED: os flashes do código duram 100 ms)
+                ll = self.light_l.get(e)
+                if ll is not None and (not on or ll[0] is not cam):
+                    try:
+                        ll[0].listeners.remove(ll[1])
+                    except ValueError:
+                        pass
+                    self.light_l.pop(e)
+                if on and e not in self.light_l:
+                    fn = lambda fr, e=e: self._on_light(e, fr)
+                    cam.listeners.append(fn)
+                    self.light_l[e] = (cam, fn)
 
         def on_show(self):
             self.app.rig.set_mode(PUPIL_MODE)
@@ -3985,6 +4759,8 @@ if tk is not None:
             self._sync_monitors(False)
 
         def can_leave(self):
+            if isinstance(self.exam, LedExam) and self.exam.t_end is None:
+                return False, "Desarme a prontidão (LED) antes de sair."
             if self.exam is not None and self.exam.t_end is None:
                 return False, "Encerre a avaliação da pupila antes de sair."
             if self.saving:
@@ -3998,6 +4774,12 @@ if tk is not None:
                 else:
                     self.start()
                 return True
+            if self.app.args.simular and self.mode == "led" and key in ("1", "2", "3", "4"):
+                # simulação: aperta o "botão do estimulador" (1 = toque isolado, não dispara)
+                SimCapture.led_par = {e: (self.app.rig.cams[e].index or 0) % 2 for e in EYES}
+                SimCapture.led = (time.monotonic(), int(key))
+                self.app.toast.show(f"Simulação: estimulador com {key} flash(es).", "info")
+                return True
             return False
 
         # -- ações ------------------------------------------------------------
@@ -4010,16 +4792,41 @@ if tk is not None:
             self.title_lbl.configure(text=PUPIL_TITLES[mode])
             self.guide_lbl.configure(text=self.GUIDE[mode])
             for e in EYES:
-                if mode == "dpar":
-                    self.thumb_boxes[(e, 2)].pack(side="right", padx=(0, 10), pady=10,
-                                                  before=self.thumb_boxes[(e, 1)])
+                if mode in ("dpar", "led"):
+                    if not self.thumb_boxes[(e, 2)].winfo_ismapped():
+                        self.thumb_boxes[(e, 2)].pack(side="right", padx=(0, 10), pady=10,
+                                                      before=self.thumb_boxes[(e, 1)])
                 else:
                     self.thumb_boxes[(e, 2)].pack_forget()
+            if mode == "led":
+                self.led_row.pack(fill="x", pady=(8, 0))
+            else:
+                self.led_row.pack_forget()
+            led = mode == "led"
+            self.b_start.set_text("◉  Prontidão" if led else "▶  Iniciar avaliação")
+            self.b_stop.set_text("■  Desarmar" if led else "■  Encerrar e salvar")
+            SimCapture.lantern = not led
+            self.last_snap = None
             self.reset()
             self.saved_lbl.configure(text="")
             self.open_btn.pack_forget()
             if mode == "dpar":
                 self.app.toast.show("DPAR: apague as luzes da sala e use uma lanterna de foco estreito.", "info", 5000)
+
+        def toggle_ignore(self):
+            if self.exam is not None and self.exam.t_end is None:
+                return
+            self.led_ignore = not self.led_ignore
+            self.led_ign_btn.set_selected(self.led_ignore)
+            if self.led_ignore:
+                self.app.toast("Aborto ignorado: troca de etapa não vista usa o tempo previsto; o botão do "
+                               "estimulador não interrompe o registro (use Desarmar).", "info", 7000)
+
+        def toggle_led(self, n):
+            if self.exam is not None and self.exam.t_end is None:
+                return
+            self.led_sel ^= {n}
+            self.led_btns[n].set_selected(n in self.led_sel)
 
         def start(self):
             if self.saving or (self.exam is not None and self.exam.t_end is None):
@@ -4029,6 +4836,23 @@ if tk is not None:
                 return
             if not any(self.app.rig.cams[e].ok for e in EYES):
                 self.app.toast.show("Nenhuma câmera com imagem.", "erro")
+                return
+            if self.mode == "led":
+                if not all(self.app.rig.cams[e].ok for e in EYES):
+                    self.app.toast.show("O modo LED precisa das DUAS câmeras (o código é visto nos dois olhos).",
+                                        "erro", 6000)
+                    return
+                if not self.led_sel:
+                    self.app.toast.show("Marque pelo menos um protocolo.", "warn")
+                    return
+                self.exam = LedExam(self.led_sel, self.led_ignore)
+                self.last_snap = None
+                self.saved_lbl.configure(text="")
+                self.open_btn.pack_forget()
+                self._shown_changed = -1
+                self._update_buttons()
+                names = ", ".join(LED_PROTOCOLS[n]["curto"] for n in LED_ORDER if n in self.led_sel)
+                self.app.toast.show(f"Prontidão: aguardando o código do estimulador ({names}).", "info", 5000)
                 return
             self.exam = PupilExam(self.mode)
             self.folder = None
@@ -4041,11 +4865,41 @@ if tk is not None:
             if self.saving:
                 return
             self.exam = None
+            self.last_snap = None
             self._shown_changed = -1
             self._update_buttons()
 
+        def _led_disarm(self):
+            ex = self.exam
+            was = ex.state in ("basal", "protocolo", "fim")
+            ex.stop()
+            if was:
+                self._led_trial_end(ex, rearm=False)
+            else:
+                self.exam = None if self.last_snap is None else ex
+                self.app.toast.show("Prontidão desarmada.", "info")
+            self._update_buttons()
+
+        def _led_trial_end(self, ex, rearm=True):
+            """Fim de uma prova LED: salva (se o protocolo começou) e rearma."""
+            snap = ex.snapshot()
+            if rearm:
+                self.exam = LedExam(self.led_sel, self.led_ignore)
+            if not ex.valid:
+                self.app.toast.show("Código recebido, mas o protocolo não começou (" + (snap["abortado"] or "?") +
+                                    "). Nada foi salvo.", "warn", 8000)
+                return
+            self.last_snap = snap
+            self._shown_changed = -1
+            prot = LED_PROTOCOLS[snap["protocolo"]]
+            self._save(snap, f"led_{prot['key']}", save_led_exam)
+
         def stop(self):
             ex = self.exam
+            if isinstance(ex, LedExam):
+                if ex.t_end is None:
+                    self._led_disarm()
+                return
             if ex is None or ex.t_end is not None or self.saving:
                 return
             ex.finish()
@@ -4055,9 +4909,12 @@ if tk is not None:
                                     "warn", 6000)
                 self._update_buttons()
                 return
+            self._save(snap, "dpar" if ex.mode == "dpar" else "pupila", save_pupil_exam)
+
+        def _save(self, snap, suffix, saver):
             app, rig, now = self.app, self.app.rig, datetime.now()
             self.folder = Path(app.cfg["saida"]).expanduser() / \
-                f"{now:%Y-%m-%d_%H%M%S}_{safe_name(app.patient_raw())}_{'dpar' if ex.mode == 'dpar' else 'pupila'}"
+                f"{now:%Y-%m-%d_%H%M%S}_{safe_name(app.patient_raw())}_{suffix}"
             info = {
                 "paciente": app.patient_raw(),
                 "data": now.strftime("%d/%m/%Y %H:%M"),
@@ -4069,13 +4926,13 @@ if tk is not None:
                                 "recorte_fracao_xywh": rig.cams[e].roi} for e in EYES},
             }
             folder = self.folder
-            self.saving = True
+            self.saving += 1
             self._update_buttons()
             self.app.toast.show("Salvando a avaliação da pupila…", "info", 2000)
 
             def work():
                 try:
-                    save_pupil_exam(folder, snap, info)
+                    saver(folder, snap, info)
                     self.after(0, lambda: self._saved(folder, snap))
                 except Exception as ex_:
                     msg = f"{type(ex_).__name__}: {ex_}"
@@ -4083,18 +4940,26 @@ if tk is not None:
             threading.Thread(target=work, daemon=True).start()
 
         def _saved(self, folder, snap):
-            self.saving = False
-            self.saved_lbl.configure(text=f"✓ Salvo em {folder.name}   ·   resultado.png · .pdf · pupila.csv · "
-                                          f"luz.csv · imagens/")
+            self.saving -= 1
+            self.folder = folder
+            led = snap.get("mode") == "led"
+            files = ("etapas.csv · cenarios.csv · linha_do_tempo.csv" if led else "pupila.csv · luz.csv")
+            self.saved_lbl.configure(text=f"✓ Salvo em {folder.name}   ·   resultado.png · .pdf · {files} · imagens/")
             self.open_btn.pack(side="right")
             self._update_buttons()
-            if snap.get("mode") == "dpar":
+            if led:
+                prot = LED_PROTOCOLS[snap["protocolo"]]["nome"]
+                if snap.get("abortado"):
+                    self.app.toast.show(f"{prot}: prova INCOMPLETA salva ({snap['abortado']}).", "warn", 9000)
+                else:
+                    self.app.toast.show(f"{prot}: prova salva. Prontidão continua armada.", "ok", 6000)
+            elif snap.get("mode") == "dpar":
                 self.app.toast.show("DPAR salvo. " + dpar_summary(snap)["texto"], "ok", 8000)
             else:
                 self.app.toast.show("Avaliação da pupila salva.", "ok")
 
         def _save_failed(self, msg):
-            self.saving = False
+            self.saving -= 1
             self._update_buttons()
             self.app.toast.show(f"Erro ao salvar: {msg}", "erro", 8000)
 
@@ -4106,12 +4971,50 @@ if tk is not None:
                 self._slot_btn.pack_forget()
                 want.pack(side="left", padx=4, before=self.b_reset)
                 self._slot_btn = want
+            led = isinstance(self.exam, LedExam)
             self.b_start.set_enabled(not running and not self.saving)
-            self.b_stop.set_enabled(running and not self.saving)
+            self.b_stop.set_enabled(running and (led or not self.saving))
             self.b_reset.set_enabled(self.exam is not None and not running and not self.saving)
             self.mode_sel.set_enabled(not running and not self.saving)
 
+        def _thumb(self, key, r):
+            cv, _ = self.thumbs[key]
+            cv.delete("all")
+            if r is None:
+                cv.create_text(self.TW / 2, self.TH / 2, text="—", fill=C["faint"], font=self.app.fonts["body"])
+                return
+            img = draw_pupil(r["frame"].img.copy(), r["reading"], label=False)
+            h, w = img.shape[:2]
+            s = min(self.TW / w, self.TH / h)
+            small = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+            ph = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+            self._thumb_photos[key] = ph
+            cv.create_image(self.TW / 2, self.TH / 2, image=ph)
+
+        LED_SHORT = {"OD": "luz OD", "OE": "luz OE", "ambos": "ambos", "escuro": "escuro"}
+
+        def _draw_thumbs_led(self, snap):
+            """Modo LED: os registros das três últimas etapas (a mais nova à direita)."""
+            steps = {p["k"]: p for p in snap["etapas"]} if snap else {}
+            ks = sorted(snap["registros"])[-3:] if snap else []
+            for eye in EYES:
+                for k in range(3):
+                    _, lbl = self.thumbs[(eye, k)]
+                    j = k - (3 - len(ks))
+                    if j < 0:
+                        self._thumb((eye, k), None)
+                        lbl.configure(text="registro: --")
+                        continue
+                    reg = snap["registros"][ks[j]]
+                    r = reg.get(eye)
+                    self._thumb((eye, k), r)
+                    name = "basal" if ks[j] == 0 else self.LED_SHORT[steps[ks[j]]["cenario"]]
+                    lbl.configure(text=f"{ks[j]}·{name}: " + ("--" if r is None else f"{r['mm']:.1f} mm"))
+
         def _draw_thumbs(self, snap):
+            if self.mode == "led":
+                self._draw_thumbs_led(snap)
+                return
             kinds = PUPIL_KINDS[self.mode]
             for (eye, k), (cv, lbl) in self.thumbs.items():
                 if k >= len(kinds):
@@ -4140,28 +5043,40 @@ if tk is not None:
             f = self.app.fonts["small"]
             series = snap["series"] if snap else {}
             light = snap.get("light", {}) if snap else {}
-            dpar = bool(snap) and snap.get("mode") == "dpar"
+            led = bool(snap) and snap.get("mode") == "led"
+            dpar = bool(snap) and snap.get("mode") in ("dpar", "led")      # com as linhas de luz
             vals = [v[1] for e in EYES for v in series.get(e, []) if v[6]]
             if not vals:
                 cv.create_text(W / 2, H / 2, fill=C["faint"], font=f,
                                text="o gráfico do diâmetro aparece durante a avaliação (com ~0,5 s de atraso)"
-                               + (" · luz de cada olho em traço escuro" if self.mode == "dpar" else ""))
+                               + (" · luz de cada olho em traço escuro" if self.mode in ("dpar", "led") else ""))
                 return
             lo, hi = math.floor(min(vals) - 0.3), math.ceil(max(vals) + 0.3)
-            T = max(10.0, snap["duracao"])
+            T0, T = 0.0, max(10.0, snap["duracao"])
+            if led:            # tempo do protocolo: código e basal negativos; escala até o fim previsto
+                ts = [p[0] for e in EYES for p in series.get(e, [])] + [t for e in EYES for t, _ in light.get(e, [])]
+                T0 = min(ts)
+                T = max(max(ts), sum(p["dur"] for p in snap["etapas"][1:]) if snap["etapas"] else 0.0, T0 + 5)
             x0, x1, y0, y1 = 56, W - (44 if dpar else 16), 12, H - 22
-            X = lambda t: x0 + (x1 - x0) * t / T
+            X = lambda t: x0 + (x1 - x0) * (t - T0) / (T - T0)
             Y = lambda v: y1 - (y1 - y0) * (min(hi, max(lo, v)) - lo) / max(1e-6, hi - lo)
             YL = lambda v: y1 - (y1 - y0) * v / 100.0
             step = 1 if hi - lo <= 6 else 2
+            t_last = max((t for e in EYES for t, _ in light.get(e, [])[-1:]), default=T)
+            for p in snap.get("etapas", []):
+                if p.get("ini") is not None:
+                    fim = p["fim"] if p.get("fim") is not None else t_last
+                    cv.create_rectangle(X(p["ini"]), y0, X(fim), y1, outline="",
+                                        fill=self.LED_BAND[p["cenario"]] if p["valida"] or p.get("fim") is None
+                                        else C["panel"])
             for v in range(int(lo), int(hi) + 1, step):
                 cv.create_line(x0, Y(v), x1, Y(v), fill=C["border"])
                 cv.create_text(x0 - 8, Y(v), text=f"{v} mm", anchor="e", fill=C["muted"], font=f)
             if dpar:
                 for v in (0, 50, 100):
                     cv.create_text(x1 + 6, YL(v), text=f"{v}%", anchor="w", fill=C["muted"], font=f)
-            tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if T / s <= 12)
-            for k in range(0, int(T) + 1, tstep):
+            tstep = next(s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300) if (T - T0) / s <= 12)
+            for k in range(int(math.ceil(T0 / tstep)) * tstep, int(T) + 1, tstep):
                 cv.create_text(X(k), H - 10, text=f"{k} s", fill=C["muted"], font=f)
 
             def poly(pts, col, width):
@@ -4186,7 +5101,8 @@ if tk is not None:
                         cx, cy = X(p[0]), Y(p[1])
                         cv.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=C["rec"], outline="")
                 poly([(p[0], Y(p[1])) for p in series.get(e, []) if p[6]], self.EYE_COLORS[e], 2)
-                for r in snap["extremes"][e].values():
+                marks = list(snap["extremes"][e].values()) + [r.get(e) for r in snap.get("registros", {}).values()]
+                for r in marks:
                     if r:
                         cx, cy = X(r["t"]), Y(r["mm"])
                         cv.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, outline=self.EYE_COLORS[e], width=2,
@@ -4199,6 +5115,76 @@ if tk is not None:
                 lx -= f.measure(label) + 34
                 cv.create_line(lx, y0 + 6, lx + 18, y0 + 6, fill=col, width=3)
                 cv.create_text(lx + 24, y0 + 6, text=label, anchor="w", fill=C["text"], font=f)
+
+        def _led_event(self, ex, kind, val):
+            toast = self.app.toast.show
+            if kind == "codigo":
+                toast(f"Código de {val} flashes: {LED_PROTOCOLS[val]['nome']}. Basal de {LED_BASAL_S:.0f} s no "
+                      f"escuro…", "info", 6000)
+            elif kind == "ignorado":
+                toast(f"Código de {val} flashes ({LED_PROTOCOLS[val]['curto']}) não está marcado: ignorado.", "warn",
+                      6000)
+            elif kind == "desconhecido":
+                toast(f"Sequência de {val} flashes não corresponde a nenhum protocolo: ignorada.", "warn", 6000)
+            elif kind == "manual":
+                toast(f"LEDs acesos no modo manual ({val:.1f} s): nada foi registrado.", "info", 4000)
+            elif kind == "abortado":
+                toast(f"Prova interrompida: {val}.", "warn", 8000)
+            elif kind == "fim":
+                self._led_trial_end(ex)
+                self._update_buttons()
+
+        def _tick_led(self):
+            ex = self.exam
+            if isinstance(ex, LedExam) and ex.t_end is None:
+                for kind, val in ex.poll():
+                    self._led_event(ex, kind, val)
+                ex = self.exam                       # pode ter sido rearmada
+            armed = isinstance(ex, LedExam) and ex.t_end is None
+            st = ex.status() if armed else None
+            trial = st is not None and st["state"] != "armado"
+            if trial:
+                key, src = (id(ex), ex.changed), ex
+            elif self.last_snap is not None:
+                key, src = ("ultima", id(self.last_snap)), self.last_snap
+            elif armed:
+                key, src = ("buffer",), ex
+            else:
+                key, src = ("nada",), None
+            live = src is ex and armed
+            if key != self._shown_changed or (live and self._n % 6 == 0):
+                snap = src.snapshot() if isinstance(src, LedExam) else src
+                if key != self._shown_changed:
+                    self._draw_thumbs(snap if snap and snap.get("registros") else None)
+                    self._shown_changed = key
+                self._draw_chart(snap)
+            if trial and st.get("t") is not None:
+                self.timer_lbl.configure(text=fmt_time(st["t"]))
+            elif not trial:
+                self.timer_lbl.configure(text="--:--.-" if armed else "00:00.0")
+            if trial:
+                n = LED_PROTOCOLS[st["n"]]["curto"]
+                if st["state"] == "basal":
+                    text, col = f"● BASAL (escuro) · {n}", C["warn"]
+                elif st["state"] == "protocolo":
+                    k, tot, name = st["etapa"]
+                    text, col = f"● ETAPA {k}/{tot} · {name}", C["rec"]
+                else:
+                    text, col = "● FINALIZANDO", C["rec"]
+            elif armed:
+                if st["manual"]:
+                    text, col = "◉ ARMADO · LEDs acesos (manual)", C["warn"]
+                elif st["pulsos"]:
+                    text, col = f"◉ ARMADO · código: {st['pulsos']} flash(es)…", C["warn"]
+                else:
+                    text, col = "◉ ARMADO · aguardando o código", C["ok"]
+            elif self.saving:
+                text, col = "SALVANDO", C["accent"]
+            else:
+                text, col = "DESARMADO", C["muted"]
+            if self.saving and armed:
+                text += " · salvando"
+            self.state_lbl.configure(text=text, fg=col)
 
         def tick(self):
             self._n += 1
@@ -4223,6 +5209,9 @@ if tk is not None:
                     self.now_lbl[eye].configure(text="--")
                     self.now_sub[eye].configure(text="sem medida\n(piscada, foco ou luz IR)" if fr is not None
                                                 else "")
+            if self.mode == "led":
+                self._tick_led()
+                return
             ex = self.exam
             running = ex is not None and ex.t_end is None
             if ex is None:
@@ -4254,6 +5243,8 @@ if tk is not None:
             self.state_lbl.configure(text=text, fg=col)
 
     def fmt_time(s: float) -> str:
+        if s < 0:
+            return "-" + fmt_time(-s)
         m, s = divmod(max(0.0, s), 60)
         return f"{int(m):02d}:{s:04.1f}"
 

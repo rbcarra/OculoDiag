@@ -12,8 +12,8 @@ android {
         applicationId = "br.oculodiag"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
         ndk {
             // celulares e tablets atuais; o OpenCV traz também x86, que não interessa
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

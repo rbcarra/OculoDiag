@@ -18,7 +18,7 @@ import kotlin.math.roundToLong
  * Toda imagem é mostrada e salva na VISTA DO EXAMINADOR: OD à esquerda.
  */
 
-const val VERSION = "1.4-android"
+const val VERSION = "1.5-android"
 
 val EYES = listOf("OD", "OE")
 const val EXTRA = "EXT"               // câmera extra opcional (rosto, cena...), só gravada
@@ -231,6 +231,7 @@ fun safeName(text: String?): String {
 }
 
 fun fmtTime(s: Double): String {
+    if (s < 0) return "-" + fmtTime(-s)         // modo LED: basal antes de t = 0
     val t = max(0.0, s)
     val m = (t / 60).toInt()
     return String.format(Locale.US, "%02d:%04.1f", m, t - 60 * m)

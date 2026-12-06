@@ -344,14 +344,21 @@ private fun pupilChart(d: Draw, box: IntArray, snap: PupilSnapshot, fS: Paint, f
         d.text(x0, (y0 + y1) / 2, "sem medidas", fS, MUTED)
         return
     }
-    val withLight = snap.mode == "dpar"
+    val withLight = snap.mode == "dpar" || snap.mode == "led"
     val lo = floor(vals.min() - 0.3); val hi = ceil(vals.max() + 0.3)
     val T = max(1.0, ts.max())
+    val T0 = if (snap.mode == "led") min(0.0, ts.min()) else 0.0     // LED: código e basal antes de t = 0
     val px0 = x0 + 46f; val py0 = y0 + 8f; val px1 = x1 - (if (withLight) 44f else 10f); val py1 = y1 - 28f
-    fun X(t: Double) = (px0 + (px1 - px0) * t / T).toFloat()
+    fun X(t: Double) = (px0 + (px1 - px0) * (t - T0) / (T - T0)).toFloat()
     fun Y(v: Double) = (py1 - (py1 - py0) * (v.coerceIn(lo, hi) - lo) / max(1e-6, hi - lo)).toFloat()
     fun YL(v: Double) = (py1 - (py1 - py0) * v / 100.0).toFloat()
     val step = if (hi - lo <= 8) 1 else 2
+    val band = Paint()
+    for (p in snap.led?.etapas.orEmpty()) {          // LED: faixa de cada etapa, na cor do cenário
+        val a = p.ini ?: continue; val b = p.fim ?: continue
+        band.color = if (p.valida) LED_SCEN_RGB.getValue(p.cenario) else rgb(248, 249, 250)
+        d.c.drawRect(X(a), py0, X(b), py1, band)
+    }
     var v = lo.toInt()
     while (v <= hi.toInt()) {
         d.line(px0, Y(v.toDouble()), px1, Y(v.toDouble()), LINE, 1f)
@@ -359,8 +366,8 @@ private fun pupilChart(d: Draw, box: IntArray, snap: PupilSnapshot, fS: Paint, f
         v += step
     }
     if (withLight) for (p in listOf(0, 50, 100)) d.text(px1 + 6, YL(p.toDouble()) - 8, "$p%", fS, MUTED)
-    val tstep = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300).firstOrNull { T / it <= 12 } ?: 600
-    var k = 0
+    val tstep = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300).firstOrNull { (T - T0) / it <= 12 } ?: 600
+    var k = ceil(T0 / tstep).toInt() * tstep
     while (k <= T.toInt()) {
         d.line(X(k.toDouble()), py1, X(k.toDouble()), py1 + 4, MUTED, 1f)
         d.text(X(k.toDouble()) - 8, py1 + 8, "$k s", fS, MUTED)
@@ -386,6 +393,10 @@ private fun pupilChart(d: Draw, box: IntArray, snap: PupilSnapshot, fS: Paint, f
         for (kind in kinds) {
             val ex = snap.extremes[e]?.get(kind) ?: continue
             d.circle(X(ex.t), Y(ex.mm), 5f, EYE_RGB.getValue(e), Color.WHITE, 2f)
+        }
+        for (r in snap.led?.registros.orEmpty().values) {     // LED: registro de cada etapa
+            val x = r.eyes[e] ?: continue
+            d.circle(X(x.t), Y(x.mm), 5f, EYE_RGB.getValue(e), Color.WHITE, 2f)
         }
     }
     val items = ArrayList<Triple<String, Int, Boolean>>()       // (rótulo, cor, é linha)
@@ -606,5 +617,282 @@ fun savePupilExam(folder: File, snap: PupilSnapshot, info: ReportInfo) {
         for (e in EYES) for (l in snap.light[e].orEmpty()) f.write(fmt("%s,%.3f,%.1f\n", e, l.t, l.v))
     }
     savePngPdf(composePupilReport(snap, info), folder)
+    File(folder, "exame.json").writeText(meta.toString(2))
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  Estímulo LED padronizado
+// ════════════════════════════════════════════════════════════════════════
+
+val LED_SCEN_RGB = mapOf("OD" to rgb(219, 230, 254), "OE" to rgb(254, 226, 205), "ambos" to rgb(233, 220, 252),
+    "escuro" to rgb(229, 231, 235))
+
+private fun fmtMs(m: Double?, sd: Double?, n: Int? = null): String {
+    if (m == null) return "—"
+    var t = fmt("%.2f", m) + (if (sd != null) fmt(" ± %.2f", sd) else "")
+    if (n != null && n > 0) t += "  (n $n)"
+    return t
+}
+
+fun ledMarkedBitmap(r: LedEyeReg): Bitmap {
+    val m = r.frame.img.toMat()
+    drawPupil(m, r.reading, false)
+    return matToBitmap(m, release = true)
+}
+
+/** Página do modo LED: tabela dos 4 cenários (média ± DP de cada olho), o
+ *  gráfico com as etapas e o registro de cada etapa com as fotos. */
+fun composeLedReport(snap: PupilSnapshot, info: ReportInfo): Bitmap {
+    val led = snap.led!!
+    val stats = ledStats(snap)
+    val steps = led.etapas; val regs = led.registros
+    val prot = led.protocolo?.let { LED_PROTOCOLS[it] }
+    val sample = regs.values.flatMap { it.eyes.values }.firstOrNull { it != null }?.frame?.img
+    val ar = if (sample != null) sample.w.toDouble() / sample.h else 4.0 / 3
+    val W = 1400; val margin = 44; val pad = 18; val gap = 14
+    val warnC = rgb(180, 83, 9)
+    val fH = font(18, true); val fB = font(15); val fS = font(13); val fTag = font(12, true); val fBB = font(15, true)
+    val ncol = 4
+    val cw = (W - 2 * margin - (ncol - 1) * gap) / ncol
+    val tw = (cw - 2 * 12 - 8) / 2
+    val th = (tw / ar).roundToInt()
+    val ch = 12 + 22 + 20 + th + 8 + 40 + 12
+    val nrows = max(1, (steps.size + ncol - 1) / ncol)
+    val headerH = 132; val tableH = 2 * pad + 34 + 30 + 4 * 30; val chartH = 330; val footerH = 54
+    val probe = Draw(Canvas(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)))
+    val warnLines = ArrayList<String>()
+    led.abortado?.let {
+        warnLines += probe.wrap("⚠ Prova incompleta: $it. Só as etapas conferidas entram nos cálculos.", fB,
+            W - 2 * margin - 2 * pad)
+    }
+    val blind = steps.filter { it.fimPrevisto }.map { it.k }
+    if (blind.isNotEmpty()) warnLines += probe.wrap("⚠ Aborto ignorado: a troca de luz no fim da(s) etapa(s) " +
+        blind.joinToString(", ") + " não foi vista; usado o tempo previsto pela tabela do protocolo.", fB,
+        W - 2 * margin - 2 * pad)
+    val warnH = if (warnLines.isNotEmpty()) 2 * pad + 22 * warnLines.size + 16 else 0
+    val regsH = 50 + nrows * (ch + gap)
+    val H = headerH + warnH + tableH + 24 + chartH + 24 + regsH + footerH + margin / 2
+
+    val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    c.drawColor(Color.WHITE)
+    val d = Draw(c)
+    val sub = "${prot?.nome ?: "—"} · código de ${led.protocolo} flashes · estimulador LED no headset · OD à esquerda · " +
+        "mm estimado com íris de $HVID_MM mm · luz = brilho relativo de cada câmera"
+    header(d, W, margin, headerH, PUPIL_TITLES.getValue("led"), sub, info)
+    var y = headerH
+    if (warnLines.isNotEmpty()) {
+        d.rrect(margin, y, W - margin, y + warnH - 16, 14, rgb(254, 243, 199))
+        for ((i, ln) in warnLines.withIndex()) d.text(margin + pad, y + pad + 22 * i, ln, fB, warnC)
+        y += warnH
+    }
+
+    // tabela dos cenários
+    d.rrect(margin, y, W - margin, y + tableH, 14, CARD)
+    d.text(margin + pad, y + pad - 2, "Pupila por cenário · média ± desvio-padrão (mm)", fH, INK)
+    val tx = margin + pad; val ty = y + pad + 34
+    val cols = listOf("Cenário" to 0, "Etapas" to 190, "OD · linha do tempo" to 260, "OD · fim das etapas" to 470,
+        "OE · linha do tempo" to 680, "OE · fim das etapas" to 890, "Luz OD / OE" to 1100)
+    for ((name, dx) in cols) d.text(tx + dx, ty, name, fTag, MUTED)
+    val sw = Paint()
+    for ((i, s) in LED_SCEN.withIndex()) {
+        val row = stats.getValue(s); val yy = ty + 30 + 30 * i
+        sw.color = LED_SCEN_RGB.getValue(s)
+        c.drawRect((tx - 6).toFloat(), (yy - 4).toFloat(), (tx + 10).toFloat(), (yy + 18).toFloat(), sw)
+        d.text(tx + 16, yy, LED_SCEN_NAMES.getValue(s), fBB, INK)
+        d.text(tx + 190, yy, row.etapas.toString(), fB, INK)
+        for ((j, e) in EYES.withIndex()) {
+            val o = row.olhos.getValue(e)
+            d.text(tx + 260 + 420 * j, yy, fmtMs(o.media, o.dp, o.n), fB, if (o.media != null) EYE_RGB.getValue(e) else MUTED)
+            d.text(tx + 470 + 420 * j, yy, fmtMs(o.regMedia, o.regDp, o.regN), fB, INK)
+        }
+        d.text(tx + 1100, yy, EYES.joinToString(" / ") { e -> row.luz[e]?.let { fmt("%.0f%%", it) } ?: "—" }, fB, INK)
+    }
+    y += tableH + 24
+
+    d.rrect(margin, y, W - margin, y + chartH, 14, CARD)
+    d.text(margin + pad, y + pad - 2, "Diâmetro e luz ao longo da prova · faixas = etapas (t = 0 no 1º passo)", fH, INK)
+    pupilChart(d, intArrayOf(margin + pad, y + 50, W - margin - pad, y + chartH - 8), snap, fS, fTag)
+    y += chartH + 24
+
+    d.text(margin, y, fmt("Registro no fim de cada etapa (últimos %.0f ms)", LED_REG_S * 1000), fH, INK)
+    y += 36
+    for ((i, p) in steps.withIndex()) {
+        val cx = margin + (i % ncol) * (cw + gap); val cy = y + (i / ncol) * (ch + gap)
+        d.rrect(cx, cy, cx + cw, cy + ch, 12, if (p.valida) LED_SCEN_RGB.getValue(p.cenario) else CARD)
+        d.text(cx + 12, cy + 10, "${p.k}. ${p.nome}", fBB, if (p.valida) INK else MUTED)
+        val a = p.ini; val b = p.fim
+        var whenTxt = if (!p.valida || a == null || b == null) "não conferida" else fmt("%.1f → %.1f s", a, b)
+        if (p.valida && p.fimPrevisto) whenTxt += " · fim previsto"
+        d.text(cx + 12, cy + 32, whenTxt, fS, MUTED)
+        val r = regs[p.k]
+        for ((j, e) in EYES.withIndex()) {
+            val ix = cx + 12 + j * (tw + 8); val iy = cy + 54
+            val rec = if (p.valida) r?.eyes?.get(e) else null
+            if (rec == null) {
+                d.rrect(ix, iy, ix + tw, iy + th, 6, EMPTY)
+                d.text(ix + 8, iy + th / 2 - 8, "sem medida", fS, MUTED)
+            } else {
+                val bm = ledMarkedBitmap(rec)
+                d.fit(bm, ix, iy, tw, th)
+                bm.recycle()
+            }
+            d.text(ix, iy + th + 6, "$e " + (rec?.let { fmt("%.2f mm", it.mm) } ?: "--"), fBB, EYE_RGB.getValue(e))
+            val lz = r?.luzes?.get(e)
+            d.text(ix, iy + th + 24, "luz " + (lz?.let { fmt("%.0f%%", it) } ?: "--"), fS, MUTED)
+        }
+    }
+
+    d.text(margin, H - footerH + 8, info.tecnico.joinToString("  ·  "), fS, MUTED)
+    d.text(margin, H - footerH + 28, "OculoDiag $VERSION · gerado em ${now("dd/MM/yyyy HH:mm")} · linha do tempo a " +
+        "cada 0,1 s em linha_do_tempo.csv · etapas.csv · cenarios.csv · medidas quadro a quadro em pupila.csv e luz.csv",
+        fS, MUTED)
+    return bmp
+}
+
+private fun rn(v: Double?, n: Int = 2): Any = v?.let { Math.round(it * Math.pow(10.0, n.toDouble())) / Math.pow(10.0, n.toDouble()) }
+    ?: JSONObject.NULL
+
+private fun cell(v: Double?, pat: String) = v?.let { fmt(pat, it) } ?: ""
+
+fun saveLedExam(folder: File, snap: PupilSnapshot, info: ReportInfo) {
+    folder.mkdirs()
+    File(folder, "imagens").mkdirs()
+    val led = snap.led!!
+    val prot = LED_PROTOCOLS.getValue(led.protocolo!!)
+    val stats = ledStats(snap)
+    val etapasJ = JSONArray()
+    File(folder, "etapas.csv").bufferedWriter().use { f ->
+        f.write("etapa,nome,cenario,duracao_nominal_s,inicio_s,fim_s,valida,fim_visto_pela_luz,t_registro_s," +
+            "luz_OD_pct,luz_OE_pct," +
+            "OD_mm,OD_razao,OD_medidas,OD_janela_s,OE_mm,OE_razao,OE_medidas,OE_janela_s,foto_OD,foto_OE\n")
+        for (p in led.etapas) {
+            val r = if (p.valida) led.registros[p.k] else null
+            val olhos = JSONObject()
+            val cells = HashMap<String, List<String>>()
+            for (e in EYES) {
+                val rec = r?.eyes?.get(e)
+                if (rec == null) {
+                    olhos.put(e, JSONObject.NULL)
+                    cells[e] = listOf("", "", "", "", "")
+                    continue
+                }
+                val base = fmt("imagens/etapa_%02d_%s_%s", p.k, p.cenario, e)
+                writePng(rec.frame.img, File(folder, "$base.png"))
+                val m = rec.frame.img.toMat()
+                drawPupil(m, rec.reading)
+                Imgcodecs.imwrite(File(folder, "${base}_marcada.png").absolutePath, m)
+                m.release()
+                val rd = rec.reading
+                olhos.put(e, JSONObject().apply {
+                    put("mm_estimado", rn(rec.mm)); put("razao_pupila_iris", rn(rec.ratio, 4)); put("medidas", rec.n)
+                    put("janela_s", rec.janela); put("t_foto_s", rn(rec.t, 3)); put("pupila_diam_px", rn(2 * rd.r))
+                    put("iris_diam_px", rn(2 * rd.iris.third)); put("imagem", "$base.png")
+                    put("imagem_marcada", "${base}_marcada.png")
+                })
+                cells[e] = listOf(fmt("%.2f", rec.mm), fmt("%.4f", rec.ratio), rec.n.toString(), rec.janela.toString(),
+                    "$base.png")
+            }
+            etapasJ.put(JSONObject().apply {
+                put("etapa", p.k); put("nome", p.nome); put("cenario", p.cenario); put("duracao_nominal_s", p.dur)
+                put("inicio_s", rn(p.ini, 3)); put("fim_s", rn(p.fim, 3)); put("valida", p.valida)
+                put("fim_visto_pela_luz", !p.fimPrevisto)
+                put("t_registro_s", rn(r?.t, 3))
+                put("luz_pct", JSONObject().apply { r?.luzes?.forEach { (x, v) -> put(x, rn(v, 1)) } })
+                put("olhos", olhos)
+            })
+            val row = arrayListOf(p.k.toString(), "\"${p.nome}\"", p.cenario, fmt("%.0f", p.dur), cell(p.ini, "%.3f"),
+                cell(p.fim, "%.3f"), if (p.valida) "1" else "0", if (p.fimPrevisto) "0" else "1", cell(r?.t, "%.3f"))
+            for (x in EYES) row += cell(r?.luzes?.get(x), "%.1f")
+            row += cells.getValue("OD").subList(0, 4) + cells.getValue("OE").subList(0, 4) +
+                listOf(cells.getValue("OD")[4], cells.getValue("OE")[4])
+            f.write(row.joinToString(",") + "\n")
+        }
+    }
+    val cenJ = JSONObject()
+    File(folder, "cenarios.csv").bufferedWriter().use { f ->
+        f.write("cenario,olho,etapas_validas,media_mm,dp_mm,medidas,registros_media_mm,registros_dp_mm,registros," +
+            "luz_media_pct\n")
+        for (s in LED_SCEN) {
+            val row = stats.getValue(s)
+            val olhos = JSONObject()
+            for (e in EYES) {
+                val o = row.olhos.getValue(e)
+                olhos.put(e, JSONObject().apply {
+                    put("linha_do_tempo", JSONObject().apply {
+                        put("media_mm", rn(o.media)); put("dp_mm", rn(o.dp)); put("medidas", o.n)
+                    })
+                    put("fim_das_etapas", JSONObject().apply {
+                        put("media_mm", rn(o.regMedia)); put("dp_mm", rn(o.regDp)); put("registros", o.regN)
+                    })
+                    put("luz_media_pct", rn(row.luz[e], 1))
+                })
+                f.write("$s,$e,${row.etapas},${cell(o.media, "%.3f")},${cell(o.dp, "%.3f")},${o.n}," +
+                    "${cell(o.regMedia, "%.3f")},${cell(o.regDp, "%.3f")},${o.regN},${cell(row.luz[e], "%.1f")}\n")
+            }
+            cenJ.put(s, JSONObject().apply {
+                put("nome", LED_SCEN_NAMES.getValue(s)); put("etapas_validas", row.etapas); put("olhos", olhos)
+            })
+        }
+    }
+    // linha do tempo a cada 0,1 s
+    val started = led.etapas.filter { it.ini != null }
+    val ts = EYES.flatMap { e -> snap.series[e].orEmpty().map { it.t } + snap.light[e].orEmpty().map { it.t } }
+    File(folder, "linha_do_tempo.csv").bufferedWriter().use { f ->
+        f.write("t_s,etapa,cenario,valida,OD_mm,OE_mm,luz_OD_pct,luz_OE_pct\n")
+        if (ts.isNotEmpty()) {
+            val b0 = floor(ts.min() * 10).toInt(); val b1 = ceil(ts.max() * 10).toInt()
+            val mm = EYES.associateWith { HashMap<Int, ArrayList<Double>>() }
+            val lz = EYES.associateWith { HashMap<Int, ArrayList<Double>>() }
+            for (e in EYES) {
+                for (p in snap.series[e].orEmpty()) if (p.valid)
+                    mm.getValue(e).getOrPut(floor(p.t * 10).toInt()) { ArrayList() } += p.mm
+                for (l in snap.light[e].orEmpty()) lz.getValue(e).getOrPut(floor(l.t * 10).toInt()) { ArrayList() } += l.v
+            }
+            for (b in b0 until b1) {
+                val t = b / 10.0
+                val p = started.firstOrNull { t >= it.ini!! && t < (it.fim ?: Double.POSITIVE_INFINITY) }
+                val row = arrayListOf(fmt("%.1f", t), p?.k?.toString() ?: "",
+                    p?.cenario ?: if (t < 0) "codigo" else "", p?.let { if (it.valida) "1" else "0" } ?: "")
+                for (e in EYES) row += mm.getValue(e)[b]?.let { fmt("%.2f", median(it.toDoubleArray())) } ?: ""
+                for (e in EYES) row += lz.getValue(e)[b]?.let { fmt("%.1f", it.average()) } ?: ""
+                f.write(row.joinToString(",") + "\n")
+            }
+        }
+    }
+    File(folder, "pupila.csv").bufferedWriter().use { f ->
+        f.write("olho,t_s,pupila_mm_estimado,razao_pupila_iris,pupila_diam_px,iris_diam_px,confianca,valida,luz_pct\n")
+        for (e in EYES) for (p in snap.series[e].orEmpty())
+            f.write(fmt("%s,%.3f,%.2f,%.4f,%.2f,%.2f,%.2f,%d,%s\n", e, p.t, p.mm, p.ratio, p.diamPx, p.irisPx, p.conf,
+                if (p.valid) 1 else 0, p.luz?.let { fmt("%.1f", it) } ?: ""))
+    }
+    File(folder, "luz.csv").bufferedWriter().use { f ->
+        f.write("olho,t_s,luz_pct\n")
+        for (e in EYES) for (l in snap.light[e].orEmpty()) f.write(fmt("%s,%.3f,%.1f\n", e, l.t, l.v))
+    }
+    val meta = JSONObject().apply {
+        put("programa", "OculoDiag $VERSION"); put("exame", "led"); put("paciente", info.paciente); put("data", info.data)
+        put("protocolo", JSONObject().apply {
+            put("codigo_flashes", led.protocolo); put("chave", prot.key); put("nome", prot.nome)
+        })
+        put("completo", led.abortado == null); put("abortado", led.abortado ?: JSONObject.NULL)
+        put("escala_relogio_estimulador", rn(led.escala, 4)); put("ignorar_aborto", led.ignorarAborto)
+        put("tempo", "t = 0 no acendimento do 1º passo (tempos negativos: código e basal)")
+        put("vista", "examinador (OD à esquerda)")
+        put("regua", "mm = (diâmetro pupila / diâmetro íris) × $HVID_MM mm")
+        put("registro", "mediana das medidas válidas nos últimos $LED_REG_S s de cada etapa (sem medida: janela de " +
+            LED_REG_WIDEN.joinToString(" ou ") + " s), foto = quadro mais perto da mediana")
+        put("codigo", JSONObject().apply {
+            put("n", led.protocolo)
+            put("pulsos", JSONArray().apply {
+                led.codigo.orEmpty().forEach { (a, b) -> put(JSONArray(listOf(rn(a, 3), rn(b, 3)))) }
+            })
+        })
+        put("etapas", etapasJ); put("cenarios", cenJ)
+        put("cenarios_calculo", "linha do tempo: todas as medidas válidas dentro das etapas conferidas de cada " +
+            "cenário (a basal conta como ambos apagados); fim das etapas: os registros")
+        put("cameras", info.cameras)
+    }
+    savePngPdf(composeLedReport(snap, info), folder)
     File(folder, "exame.json").writeText(meta.toString(2))
 }

@@ -662,6 +662,7 @@ class PupilSnapshot(
     val light: Map<String, List<LightSample>>,
     val extremes: Map<String, Map<String, Extreme?>>,
     val duracao: Double,
+    val led: LedInfo? = null,          // só no modo LED (Led.kt)
 )
 
 val PUPIL_KINDS = mapOf(
@@ -674,10 +675,12 @@ val PUPIL_KINDS = mapOf(
         Triple("luz_OE", "Luz em OE", "lanterna no olho esquerdo"),
         Triple("escuro", "Menor luz", "penumbra"),
     ),
+    "led" to emptyList(),     // modo LED: registros por etapa, não extremos
 )
 val KIND_FILES = mapOf("max" to "maior", "min" to "menor", "luz_OD" to "luz_em_OD", "luz_OE" to "luz_em_OE",
     "escuro" to "menor_luz")
-val PUPIL_TITLES = mapOf("luz" to "Pupila · resposta à luz", "dpar" to "DPAR · defeito pupilar aferente relativo")
+val PUPIL_TITLES = mapOf("luz" to "Pupila · resposta à luz", "dpar" to "DPAR · defeito pupilar aferente relativo",
+    "led" to "Pupila · estímulo LED padronizado")
 
 fun otherEye(e: String) = EYES[1 - EYES.indexOf(e)]
 
@@ -696,37 +699,39 @@ fun otherEye(e: String) = EYES[1 - EYES.indexOf(e)]
  *         lado = quanto a luz daquela câmera subiu acima do próprio mínimo,
  *         menos o quanto a do outro olho subiu (luz da sala não conta).
  */
-class PupilExam(val mode: String = "luz") {
+open class PupilExam(val mode: String = "luz") {
     companion object {
         const val MIN_CONF = 0.5
     }
 
-    private class Pend(val t: Double, val fr: Frame, val rd: PupilReading)
+    protected class Pend(val t: Double, val fr: Frame, val rd: PupilReading)
 
     val kinds = PUPIL_KINDS.getValue(mode).map { it.first }
-    private val lock = Object()
-    private val series = EYES.associateWith { ArrayList<PupilSample>() }
-    private val light = EYES.associateWith { ArrayList<LightSample>() }
+    protected val lock = Object()
+    protected val series = EYES.associateWith { ArrayList<PupilSample>() }
+    protected val light = EYES.associateWith { ArrayList<LightSample>() }
     private val extremes = EYES.associateWith { kinds.associateWith<String, Extreme?> { null }.toMutableMap() }
     private val mmq = EYES.associateWith { ArrayDeque<Pair<Double, Double>>() }   // (t, mm) recentes
-    private val pending = EYES.associateWith { ArrayDeque<Pend>() }               // à espera dos vizinhos
+    protected val pending = EYES.associateWith { ArrayDeque<Pend>() }             // à espera dos vizinhos
     private val valid = EYES.associateWith { ArrayDeque<Pend>() }                 // válidos recentes
     private val lumRange = EYES.associateWith { doubleArrayOf(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY) }
+    /** A luz vem das leituras da pupila (false: o modo LED a recebe de todos os quadros). */
+    protected open val lightFromReadings = true
     val t0 = monotonic()
     @Volatile var tEnd: Double? = null
         private set
     @Volatile var changed = 0       // conta trocas de extremo (a tela redesenha)
-        private set
+        protected set
 
     val duration get() = (tEnd ?: monotonic()) - t0
 
     fun add(eye: String, fr: Frame, rd: PupilReading?) {
         if (tEnd != null) return
         val t = fr.t - t0
-        val lum = frameLight(fr.img)
+        val lum = if (lightFromReadings) frameLight(fr.img) else null
         synchronized(lock) {
             if (tEnd != null) return
-            light.getValue(eye) += LightSample(t, lum)
+            if (lum != null) light.getValue(eye) += LightSample(t, lum)
             if (rd != null && rd.conf >= MIN_CONF) {
                 mmq.getValue(eye).addLast(t to rd.mm)
                 pending.getValue(eye).addLast(Pend(t, fr, rd))
@@ -735,7 +740,7 @@ class PupilExam(val mode: String = "luz") {
         }
     }
 
-    private fun advance(eye: String, tNow: Double, final: Boolean) {
+    protected fun advance(eye: String, tNow: Double, final: Boolean) {
         val pend = pending.getValue(eye)
         val mq = mmq.getValue(eye)
         // no fim não há vizinhos depois: os últimos usam a última janela inteira
@@ -795,7 +800,12 @@ class PupilExam(val mode: String = "luz") {
         }
         val lum = lightAt(eye, t)
         series.getValue(eye) += PupilSample(t, s.rd.mm, s.rd.ratio, 2 * s.rd.r, 2 * s.rd.iris.third, s.rd.conf, ok, lum)
-        if (!ok) return
+        if (ok) onValid(eye, s, lum)
+    }
+
+    /** Medida aceita pelo filtro (chamado com o lock). */
+    protected open fun onValid(eye: String, s: Pend, lum: Double?) {
+        val t = s.t
         val v = valid.getValue(eye)
         v.addLast(s)
         while (v.isNotEmpty() && v.first().t < t - SMOOTH_S) v.removeFirst()
@@ -849,7 +859,7 @@ class PupilExam(val mode: String = "luz") {
         }
     }
 
-    fun finish() {
+    open fun finish() {
         synchronized(lock) {
             tEnd = monotonic()
             for (e in EYES) advance(e, Double.POSITIVE_INFINITY, true)
@@ -857,7 +867,7 @@ class PupilExam(val mode: String = "luz") {
         }
     }
 
-    fun snapshot(): PupilSnapshot = synchronized(lock) {
+    open fun snapshot(): PupilSnapshot = synchronized(lock) {
         PupilSnapshot(mode, series.mapValues { it.value.toList() }, light.mapValues { it.value.toList() },
             extremes.mapValues { it.value.toMap() }, duration)
     }
