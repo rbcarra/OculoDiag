@@ -67,7 +67,7 @@ class RecordingCtl(app: OculoApp) : ScreenCtl(app) {
     var note by mutableStateOf("")
         private set
 
-    fun setNote(t: String) {
+    fun changeNote(t: String) {
         note = t
         rec?.setNote(t)
     }
@@ -282,7 +282,7 @@ fun RecordingScreen(app: OculoApp) {
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
                         modifier = Modifier.background(C.card2)) {
                         for (t in app.notes) DropdownMenuItem(text = { Text(t, color = C.text) },
-                            onClick = { menu = false; ctl.setNote(t) })
+                            onClick = { menu = false; ctl.changeNote(t) })
                         DropdownMenuItem(text = { Text("Editar lista…", color = C.accent) },
                             onClick = { menu = false; app.prefs = "anotacoes" })
                     }
@@ -291,7 +291,7 @@ fun RecordingScreen(app: OculoApp) {
                 val focus = LocalFocusManager.current
                 BasicTextField(
                     value = ctl.note,
-                    onValueChange = { ctl.setNote(it) },
+                    onValueChange = { ctl.changeNote(it) },
                     singleLine = true,
                     textStyle = TextStyle(color = C.text, fontSize = 14.sp),
                     cursorBrush = SolidColor(C.text),
@@ -304,7 +304,7 @@ fun RecordingScreen(app: OculoApp) {
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                 )
                 HSpace(6.dp)
-                RBtn("✕", { ctl.setNote("") }, kind = "ghost", height = 34.dp, fontSize = 12.sp)
+                RBtn("✕", { ctl.changeNote("") }, kind = "ghost", height = 34.dp, fontSize = 12.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Label("Resolução", C.muted, 12.sp)
