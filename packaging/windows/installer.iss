@@ -20,6 +20,7 @@ OutputBaseFilename=OculoDiag-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=oculodiag.ico
 UninstallDisplayIcon={app}\OculoDiag.exe
 
 [Languages]

@@ -94,6 +94,36 @@ fun addCaptionBand(frame: Mat, text: String, s: Double): Mat {
     return out
 }
 
+/** Faixa ABAIXO da imagem com a anotação do examinador (ex. "Dix-Hallpike para
+ *  direita"). Desenhada com o Canvas do Android por causa dos acentos (a fonte
+ *  Hershey do OpenCV é só ASCII). Altura par (o H.264 exige). */
+fun noteBand(text: String, width: Int, s: Double): Mat {
+    var bh = max(30, (40 * s).roundToInt())
+    bh += bh % 2
+    val bmp = android.graphics.Bitmap.createBitmap(width, bh, android.graphics.Bitmap.Config.ARGB_8888)
+    val cv = android.graphics.Canvas(bmp)
+    cv.drawColor(android.graphics.Color.BLACK)
+    val line = android.graphics.Paint().apply { color = android.graphics.Color.rgb(76, 141, 255) }
+    cv.drawRect(0f, 0f, width.toFloat(), 2f, line)
+    if (text.isNotEmpty()) {
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            textSize = bh * 0.55f
+        }
+        while (paint.textSize > 9f && paint.measureText(text) > width - 16) paint.textSize -= 1f
+        val fm = paint.fontMetrics
+        cv.drawText(text, 8f, bh / 2f + 1f - (fm.ascent + fm.descent) / 2f, paint)
+    }
+    val rgba = Mat()
+    org.opencv.android.Utils.bitmapToMat(bmp, rgba)
+    bmp.recycle()
+    val bgr = Mat()
+    Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+    rgba.release()
+    return bgr
+}
+
 class Row(val ncam: Int, val t: Double, val tDrv: Double, val seg: Int)
 
 /** Codifica os quadros de um olho numa thread própria, para a captura nunca
@@ -172,8 +202,14 @@ class Stream(val label: String, val path: File, val ts: List<Double>, val pupil:
  *  hardware; a extra, mais lenta, repete quadros). Altura = a do 1º stream. */
 /** `outputs`: (arquivo, legenda ou null). Os mesmos quadros vão para todas as
  *  saídas; a legenda vai numa faixa abaixo da imagem (versão em câmera lenta). */
+/** `notes`: (t, texto) -- anotação vigente em cada instante, numa faixa logo
+ *  abaixo da imagem (todos os quadros ganham a faixa, vazia quando não há
+ *  texto, para o tamanho do vídeo não mudar). */
 fun buildSideBySide(streams: List<Stream>, outputs: List<Pair<File, String?>>, fps: Double, t0: Double,
-                    progress: ((Double) -> Unit)? = null): Int {
+                    notes: List<Pair<Double, String>> = emptyList(), progress: ((Double) -> Unit)? = null): Int {
+    val sortedNotes = notes.sortedBy { it.first }
+    val withNotes = sortedNotes.any { it.second.isNotEmpty() }
+    val bands = HashMap<String, Mat>()
     val caps = streams.map { openAvi(it.path) }
     val cur = arrayOfNulls<Mat>(streams.size)
     val idx = IntArray(streams.size)
@@ -231,7 +267,7 @@ fun buildSideBySide(streams: List<Stream>, outputs: List<Pair<File, String?>>, f
                 tiles += img
                 x += img.cols()
             }
-            val frame = Mat()
+            var frame = Mat()
             Core.hconcat(tiles, frame)
             tiles.forEach { it.release() }
             for ((st, xx) in streams.zip(xs)) {
@@ -240,6 +276,19 @@ fun buildSideBySide(streams: List<Stream>, outputs: List<Pair<File, String?>>, f
             }
             Imgproc.putText(frame, fmt("%8.3f s", t - t0), Point(frame.cols() - (125 * s).toInt().toDouble(), H - 8.0),
                 Imgproc.FONT_HERSHEY_SIMPLEX, 0.5 * s, Scalar(220.0, 220.0, 220.0), 1, Imgproc.LINE_AA)
+            if (withNotes) {
+                val text = sortedNotes.lastOrNull { it.first <= t }?.second ?: ""
+                var band = bands[text]
+                if (band == null || band.cols() != frame.cols()) {
+                    band?.release()
+                    band = noteBand(text, frame.cols(), s)
+                    bands[text] = band
+                }
+                val withBand = Mat()
+                Core.vconcat(listOf(frame, band), withBand)
+                frame.release()
+                frame = withBand
+            }
             val outs = outputs.map { (_, cap) -> if (cap == null) frame else addCaptionBand(frame, cap, s) }
             val ws = writers ?: outputs.zip(outs).map { (o, m) -> newWriter(o.first, fps, m.cols(), m.rows()) }
             writers = ws
@@ -251,6 +300,7 @@ fun buildSideBySide(streams: List<Stream>, outputs: List<Pair<File, String?>>, f
         }
     } finally {
         writers?.forEach { it.release() }
+        bands.values.forEach { it.release() }
         caps.forEach { it.release() }
         cur.forEach { it?.release() }
     }
@@ -285,8 +335,10 @@ val SLOW_FILES = mapOf(PAIR_FILE to "OD_OE_lado_a_lado_camera_lenta.avi",
  */
 class Recorder(
     private val rig: CameraRig, outRoot: File, val patient: String, targetFps: Int, val modeKey: String,
-    val pupil: Boolean, private val export: (File) -> String?,
+    val pupil: Boolean, note: String = "", private val export: (File) -> String?,
 ) {
+    /** Linha do tempo da anotação: (instante monotônico, texto); o 1º vale desde o início. */
+    private val notes = mutableListOf(0.0 to note.trim())
     private val outRoot = outRoot
     val target = targetFps.toDouble()
     @Volatile var state = "idle"     // idle rec paused saving stopping saved discarded error
@@ -339,6 +391,7 @@ class Recorder(
         roles.forEach { nextDue[it] = null }
         segment = 1
         t0 = monotonic()
+        synchronized(notes) { notes[0] = t0 to notes[0].second }
         segStart = t0
         active = 0.0
         for (e in roles) {
@@ -362,6 +415,18 @@ class Recorder(
                 nextDue[eye] = next
                 writers.getValue(eye).put(fr, segment)
             }
+        }
+    }
+
+    /** Troca a anotação a partir de agora (vale para os quadros seguintes). */
+    fun setNote(text0: String) {
+        val text = text0.trim()
+        if (state !in listOf("rec", "paused")) return
+        synchronized(notes) {
+            if (text == notes.last().second) return
+            val now = monotonic()
+            if (notes.size > 1 && now - notes.last().first < 0.25) notes[notes.size - 1] = notes.last().first to text  // digitando
+            else notes += now to text
         }
     }
 
@@ -484,6 +549,13 @@ class Recorder(
                 }
             }
 
+            val notesNow = synchronized(notes) { notes.toList() }
+            val hasNotes = notesNow.any { it.second.isNotEmpty() }
+            if (hasNotes) File(tmp, "anotacoes.csv").bufferedWriter().use { f ->
+                f.write("t_s,texto\n")
+                for ((t, txt) in notesNow) f.write(fmt("%.3f", t - t0) + ",\"" + txt.replace('"', '\'') + "\"\n")
+            }
+
             val pup = if (pupil) pupilPass(0.12, 0.40) else emptyMap()
             val p0 = if (pupil) 0.40 else 0.12
             progress = p0
@@ -514,7 +586,7 @@ class Recorder(
                 val outs = ArrayList<Pair<File, String?>>()
                 outs += File(tmp, name) to null
                 if (slow) outs += File(tmp, SLOW_FILES.getValue(name)) to slowCaption(sbsFps)
-                val n = buildSideBySide(streams, outs, eff.getValue("OD"), t0) { p -> progress = a + (b - a) * p }
+                val n = buildSideBySide(streams, outs, eff.getValue("OD"), t0, notesNow) { p -> progress = a + (b - a) * p }
                 if (n > 0) {
                     playFps[name] = n / act
                     made += name
@@ -582,6 +654,14 @@ class Recorder(
                 })
                 if (mp4Fail.isNotEmpty())
                     put("aviso_mp4", "Não foi possível converter para MP4; ficaram em AVI: " + mp4Fail.joinToString(", "))
+                put("anotacoes", if (!hasNotes) JSONObject.NULL else JSONObject().apply {
+                    put("arquivo", "anotacoes.csv")
+                    put("trechos", org.json.JSONArray().apply {
+                        notesNow.forEach { (t, txt) -> put(JSONObject().apply { put("t_s", round2(t - t0)); put("texto", txt) }) }
+                    })
+                    put("observacao", "Texto do examinador, numa faixa abaixo da imagem dos vídeos lado a lado, " +
+                        "a partir de t_s (mesmo relógio de quadros.csv).")
+                })
                 put("olhos", JSONObject().apply { EYES.forEach { put(it, info(it)) } })
                 put("camera_extra", if (EXTRA in writers) info(EXTRA) else JSONObject.NULL)
                 put("observacao", "Vídeos na vista do examinador (OD à esquerda). Pausas não aparecem nos " +

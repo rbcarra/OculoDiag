@@ -41,24 +41,52 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 
-/** Paleta da versão desktop. */
+/** Esquemas de cores (os mesmos da versão desktop), trocados em Preferências. */
+val THEMES: Map<String, Map<String, Long>> = mapOf(
+    "escuro" to mapOf(
+        "bg" to 0xFF0E1116, "panel" to 0xFF141920, "card" to 0xFF1A2029, "card2" to 0xFF232A35, "card3" to 0xFF2D3543,
+        "border" to 0xFF2A3140, "text" to 0xFFE9EDF3, "muted" to 0xFF8B95A7, "faint" to 0xFF586274,
+        "accent" to 0xFF4C8DFF, "rec" to 0xFFFF4D5E, "ok" to 0xFF34D399, "warn" to 0xFFF5B041,
+        "disBg" to 0xFF181D25, "disFg" to 0xFF475064, "video" to 0xFF06080B),
+    "claro" to mapOf(
+        "bg" to 0xFFE9EDF2, "panel" to 0xFFF7F8FA, "card" to 0xFFFFFFFF, "card2" to 0xFFE6EAF0, "card3" to 0xFFD8DEE8,
+        "border" to 0xFFD3D9E3, "text" to 0xFF151A22, "muted" to 0xFF566072, "faint" to 0xFF8A93A3,
+        "accent" to 0xFF2F6FE0, "rec" to 0xFFE03445, "ok" to 0xFF22A873, "warn" to 0xFFC98410,
+        "disBg" to 0xFFECEFF3, "disFg" to 0xFFA7AFBC, "video" to 0xFF06080B),
+    "contraste" to mapOf(
+        "bg" to 0xFF000000, "panel" to 0xFF0A0A0A, "card" to 0xFF121212, "card2" to 0xFF262626, "card3" to 0xFF3A3A3A,
+        "border" to 0xFF5A5A5A, "text" to 0xFFFFFFFF, "muted" to 0xFFD6D6D6, "faint" to 0xFFA8A8A8,
+        "accent" to 0xFF3D8BFF, "rec" to 0xFFFF3344, "ok" to 0xFF22E08A, "warn" to 0xFFFFC233,
+        "disBg" to 0xFF1A1A1A, "disFg" to 0xFF6A6A6A, "video" to 0xFF000000),
+)
+val THEME_NAMES = listOf("escuro" to "Escuro", "claro" to "Claro", "contraste" to "Alto contraste")
+
+/** Paleta em uso. É estado do Compose: trocar o tema redesenha tudo na hora. */
 object C {
-    val bg = Color(0xFF0E1116)
-    val panel = Color(0xFF141920)
-    val card = Color(0xFF1A2029)
-    val card2 = Color(0xFF232A35)
-    val card3 = Color(0xFF2D3543)
-    val border = Color(0xFF2A3140)
-    val text = Color(0xFFE9EDF3)
-    val muted = Color(0xFF8B95A7)
-    val faint = Color(0xFF586274)
-    val accent = Color(0xFF4C8DFF)
-    val rec = Color(0xFFFF4D5E)
-    val ok = Color(0xFF34D399)
-    val warn = Color(0xFFF5B041)
-    val disBg = Color(0xFF181D25)
-    val disFg = Color(0xFF475064)
-    val video = Color(0xFF06080B)
+    var theme by mutableStateOf("escuro")
+        private set
+    private var p by mutableStateOf(THEMES.getValue("escuro"))
+    fun apply(name: String) {
+        theme = if (name in THEMES) name else "escuro"
+        p = THEMES.getValue(theme)
+    }
+    private fun c(k: String) = Color(p.getValue(k))
+    val bg get() = c("bg")
+    val panel get() = c("panel")
+    val card get() = c("card")
+    val card2 get() = c("card2")
+    val card3 get() = c("card3")
+    val border get() = c("border")
+    val text get() = c("text")
+    val muted get() = c("muted")
+    val faint get() = c("faint")
+    val accent get() = c("accent")
+    val rec get() = c("rec")
+    val ok get() = c("ok")
+    val warn get() = c("warn")
+    val disBg get() = c("disBg")
+    val disFg get() = c("disFg")
+    val video get() = c("video")
     val okInk = Color(0xFF05261A)
 }
 

@@ -65,6 +65,24 @@ object Storage {
         return Exported("Documentos/$PUBLIC_DIR/${folder.name}", uris)
     }
 
+    /** Abre Documentos/OculoDiag no gerenciador de arquivos. Devolve false se
+     *  o aparelho não tiver um app que abra pastas assim. */
+    fun openFolder(ctx: Context): Boolean {
+        val uri = android.provider.DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents", "primary:${Environment.DIRECTORY_DOCUMENTS}/$PUBLIC_DIR")
+        for (type in listOf(android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "resource/folder")) {
+            val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                ctx.startActivity(i)
+                return true
+            } catch (ex: Exception) {
+                Log.w("OculoDiag", "abrir pasta ($type): $ex")
+            }
+        }
+        return false
+    }
+
     fun open(ctx: Context, uri: Uri, mime: String) {
         val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -51,7 +51,7 @@ abstract class ScreenCtl(val app: OculoApp) {
 class OculoApp(val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
     val cfgFile = File(ctx.filesDir, "oculodiag.json")
-    val cfg: Config = Config.load(cfgFile)
+    val cfg: Config = Config.load(cfgFile).also { C.apply(it.tema) }
     val rig = CameraRig(ctx, cfg) { saveCfg() }
     val outRoot: File get() = Storage.workRoot(ctx)
 
@@ -64,6 +64,10 @@ class OculoApp(val ctx: Context) {
     var toast by mutableStateOf<ToastMsg?>(null)
         private set
     var confirm by mutableStateOf<Confirm?>(null)
+    /** Preferências abertas? ("anotacoes" = abrir já no campo de novo texto) */
+    var prefs by mutableStateOf<String?>(null)
+    /** Lista de anotações (cópia observável de cfg.anotacoes). */
+    val notes = androidx.compose.runtime.mutableStateListOf<String>().apply { addAll(cfg.anotacoes) }
     var statusLine by mutableStateOf("")
     /** Resolução atual das câmeras (quadrado na barra superior); "…" enquanto configura. */
     var resolution by mutableStateOf("—")
@@ -77,6 +81,22 @@ class OculoApp(val ctx: Context) {
     val screens: Map<String, ScreenCtl> = mapOf("cam" to cam, "mot" to mot, "rec" to rec, "pup" to pup)
 
     fun saveCfg() = cfg.save(cfgFile)
+
+    fun saveNotes() {
+        cfg.anotacoes.clear()
+        cfg.anotacoes.addAll(notes)
+        saveCfg()
+    }
+
+    fun setTheme(name: String) {
+        cfg.tema = name
+        C.apply(name)
+        saveCfg()
+    }
+
+    fun openOutput() {
+        if (!Storage.openFolder(ctx)) toast("Os exames ficam em Documentos/${Storage.PUBLIC_DIR} (abra pelo gerenciador de arquivos).", "info", 6000)
+    }
 
     fun patientRaw() = patient.trim()
 

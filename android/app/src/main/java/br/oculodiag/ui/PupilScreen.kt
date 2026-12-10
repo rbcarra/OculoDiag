@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -76,9 +77,11 @@ import kotlin.math.max
 class PupilCtl(app: OculoApp) : ScreenCtl(app) {
     companion object {
         val EYE_COLORS = mapOf("OD" to Color(0xFF4C8DFF), "OE" to Color(0xFFF59E4B))
-        val LIGHT_COLORS = mapOf("OD" to Color(0xFF2B4A80), "OE" to Color(0xFF7A5530))
-        val LED_BAND = mapOf("OD" to Color(0xFF1C2A44), "OE" to Color(0xFF38291C), "ambos" to Color(0xFF2C2440),
-            "escuro" to Color(0xFF1A2029))
+        // derivadas do tema (no escuro dão as cores originais)
+        val LIGHT_COLORS get() = EYE_COLORS.mapValues { (_, c) -> lerp(c, C.card, 0.5f) }
+        val LED_BAND get() = mapOf("OD" to lerp(Color(0xFF4C8DFF), C.card, 0.88f),
+            "OE" to lerp(Color(0xFFF59E4B), C.card, 0.86f), "ambos" to lerp(Color(0xFF9B6CFF), C.card, 0.86f),
+            "escuro" to C.card)
         val LED_SHORT = mapOf("OD" to "luz OD", "OE" to "luz OE", "ambos" to "ambos", "escuro" to "escuro")
         val GUIDE = mapOf(
             "luz" to "Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda a " +
@@ -464,6 +467,8 @@ fun PupilScreen(app: OculoApp) {
             else RBtn("▶  Iniciar avaliação", { ctl.start() }, kind = "primary", enabled = !ctl.saving, height = 44.dp)
             HSpace(6.dp)
             RBtn("Zerar", { ctl.reset() }, kind = "ghost", enabled = ex != null && !running && !ctl.saving, height = 44.dp)
+            HSpace(6.dp)
+            RBtn("Pasta ↗", { app.openOutput() }, kind = "ghost", height = 44.dp)
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (eye in EYES) {

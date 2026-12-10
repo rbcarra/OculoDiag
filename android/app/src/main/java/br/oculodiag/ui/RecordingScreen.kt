@@ -1,6 +1,20 @@
 package br.oculodiag.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.remember
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -49,6 +63,14 @@ class RecordingCtl(app: OculoApp) : ScreenCtl(app) {
     var fps by mutableIntStateOf(app.cfg.gravFps)
     var savedText by mutableStateOf("")
     var exported by mutableStateOf<Storage.Exported?>(null)
+    /** Anotação: vai numa faixa abaixo da imagem dos vídeos lado a lado. */
+    var note by mutableStateOf("")
+        private set
+
+    fun setNote(t: String) {
+        note = t
+        rec?.setNote(t)
+    }
     private val monitors = HashMap<String, PupilMonitor>()   // só com "Medir pupila" ligado
     private var lastSaved: Any? = null
 
@@ -121,7 +143,7 @@ class RecordingCtl(app: OculoApp) : ScreenCtl(app) {
         else if (rig.cams.getValue(EXTRA).index != null && !rig.cams.getValue(EXTRA).ok)
             app.toast("Câmera extra sem imagem — gravando só os olhos.", "warn", 5000)
         app.saveCfg()
-        val r = Recorder(rig, app.outRoot, app.patientRaw(), fps, rig.modeKey ?: app.cfg.gravModo, app.cfg.gravPupila) { folder ->
+        val r = Recorder(rig, app.outRoot, app.patientRaw(), fps, rig.modeKey ?: app.cfg.gravModo, app.cfg.gravPupila, note) { folder ->
             val ex = Storage.export(app.ctx, folder)
             app.ui { exported = ex }
             ex?.display
@@ -242,8 +264,48 @@ fun RecordingScreen(app: OculoApp) {
                 }
             }
         }
+        // a anotação como vai sair no vídeo: faixa abaixo da imagem
+        if (ctl.note.isNotBlank()) {
+            Box(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color.Black)
+                .border(2.dp, Color(0xFF4C8DFF)).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Label(ctl.note.trim(), Color.White, 16.sp, bold = true, maxLines = 1)
+            }
+        }
         // controles
         Column(Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(12.dp)).background(C.card).padding(10.dp)) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Label("Anotação", C.muted, 12.sp)
+                HSpace(6.dp)
+                var menu by remember { mutableStateOf(false) }
+                Box {
+                    RBtn("Textos ▾", { menu = true }, height = 34.dp, fontSize = 12.sp)
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
+                        modifier = Modifier.background(C.card2)) {
+                        for (t in app.notes) DropdownMenuItem(text = { Text(t, color = C.text) },
+                            onClick = { menu = false; ctl.setNote(t) })
+                        DropdownMenuItem(text = { Text("Editar lista…", color = C.accent) },
+                            onClick = { menu = false; app.prefs = "anotacoes" })
+                    }
+                }
+                HSpace(6.dp)
+                val focus = LocalFocusManager.current
+                BasicTextField(
+                    value = ctl.note,
+                    onValueChange = { ctl.setNote(it) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = C.text, fontSize = 14.sp),
+                    cursorBrush = SolidColor(C.text),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
+                    modifier = Modifier.weight(1f)
+                        .onFocusChanged { app.patientFocused = it.isFocused }
+                        .clip(RoundedCornerShape(6.dp)).background(C.card2)
+                        .border(1.dp, C.border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                )
+                HSpace(6.dp)
+                RBtn("✕", { ctl.setNote("") }, kind = "ghost", height = 34.dp, fontSize = 12.sp)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Label("Resolução", C.muted, 12.sp)
                 HSpace(6.dp)
@@ -313,6 +375,8 @@ fun RecordingScreen(app: OculoApp) {
                 RBtn("✓  Salvar registro", { ctl.save() }, kind = "success", enabled = active, height = 44.dp)
                 HSpace(6.dp)
                 RBtn("Descartar", { ctl.discard() }, enabled = active, height = 44.dp)
+                HSpace(6.dp)
+                RBtn("Pasta ↗", { app.openOutput() }, kind = "ghost", height = 44.dp)
             }
             if (ctl.savedText.isNotEmpty() && st == "saved") {
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {

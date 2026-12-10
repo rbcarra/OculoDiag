@@ -65,7 +65,7 @@ try:
 except ImportError:  # permite usar/testar o núcleo sem interface
     tk = None
 
-VERSION = "1.5"
+VERSION = "1.6"
 CONFIG_PATH = Path.home() / ".oculodiag.json"
 
 EYES = ("OD", "OE")
@@ -120,6 +120,10 @@ POSITIONS = [
 #  Configuração
 # ════════════════════════════════════════════════════════════════════════
 
+# Textos prontos para a anotação da gravação (editáveis em Preferências).
+DEFAULT_NOTES = ("Dix-Hallpike para direita", "Dix-Hallpike para esquerda", "Oculocefálico")
+
+
 def default_config(sim: bool = False) -> dict:
     rot = 0 if sim else 90
     return {
@@ -127,6 +131,8 @@ def default_config(sim: bool = False) -> dict:
                         "roi": None} for e in ROLES},
         "saida": str(Path.home() / "OculoDiag"),
         "gravacao": {"modo": "rapido", "fps": 123, "pupila": False, "formato": "mp4"},
+        "anotacoes": list(DEFAULT_NOTES),
+        "tema": "escuro",
     }
 
 
@@ -138,6 +144,11 @@ def load_config(path: Path, sim: bool = False) -> dict:
             cfg["cameras"][e].update(data.get("cameras", {}).get(e, {}))
         cfg["saida"] = data.get("saida", cfg["saida"])
         cfg["gravacao"].update(data.get("gravacao", {}))
+        notes = data.get("anotacoes")
+        if isinstance(notes, list):
+            cfg["anotacoes"] = [str(t).strip() for t in notes if str(t).strip()]
+        if data.get("tema") in ("escuro", "claro", "contraste"):
+            cfg["tema"] = data["tema"]
     except FileNotFoundError:
         pass
     except Exception as ex:  # arquivo corrompido: começa do padrão
@@ -241,6 +252,12 @@ def save_config(path: Path, cfg: dict) -> None:
 def safe_name(text: str) -> str:
     s = re.sub(r"[^\w\-]+", "_", (text or "").strip()).strip("_")
     return s[:40] or "sem_id"
+
+
+def asset(name: str) -> Path:
+    """Arquivo de assets/ (ao lado do script, ou dentro do .exe do PyInstaller)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "assets" / name
 
 
 def open_folder(path: Path) -> None:
@@ -624,8 +641,7 @@ class Camera:
 
 class CameraRig:
     """As câmeras dos dois olhos, a extra (opcional) e a configuração.
-    A extra só abre se o usuário escolheu uma câmera para ela, e nunca tira
-    a câmera de um olho. Abrir/fechar é lento e às vezes
+    A extra só abre se o usuário escolheu uma câmera para ela. Abrir/fechar é lento e às vezes
     trava por segundos, então toda operação de hardware roda serializada
     numa thread própria (nunca duas aberturas simultâneas do mesmo
     dispositivo -- causa de 'Device busy' numa versão anterior)."""
@@ -754,7 +770,7 @@ class CameraRig:
         """Troca OD <-> OE. Rotação e espelhamento acompanham a câmera física
         (dependem de como ELA está montada), por isso trocam junto."""
         a, b = self.cams["OD"], self.cams["OE"]
-        self.cams = {"OD": b, "OE": a}
+        self.cams = {**self.cams, "OD": b, "OE": a}     # a extra fica
         b.eye, a.eye = "OD", "OE"
         c = self.cfg["cameras"]
         c["OD"], c["OE"] = c["OE"], c["OD"]
@@ -781,36 +797,48 @@ class CameraRig:
         self.cfg["cameras"][eye]["roi"] = roi
         self.save_cb()
 
-    def cycle(self, eye: str, step: int):
-        """Passa este olho para a próxima câmera da lista. Se ela já é a do
-        outro olho, equivale a trocar OD <-> OE; se é a da extra, a extra
-        fica sem câmera. Na extra, a lista inclui 'nenhuma' e pula as
-        câmeras dos olhos."""
+    def _mode_for(self, role: str) -> str:
+        return EXTRA_MODE if role == EXTRA else (self.mode_key or MOTILITY_MODE)
+
+    def cycle(self, role: str, step: int):
+        """Passa este papel (OD, OE ou extra) para a próxima câmera da lista
+        -- TODAS as câmeras, inclusive as que estão em outro papel (na extra
+        a lista começa com 'nenhuma'). Se a câmera escolhida está em outro
+        papel, os dois trocam: OD <-> OE é a troca normal (orientação e
+        recorte vão junto); entre um olho e a extra só as câmeras trocam, e
+        um olho que ficaria sem câmera pega a primeira livre (ex.: a webcam
+        do notebook caiu num olho -- ◀ ▶ na extra a puxa para lá e o olho
+        fica com a câmera IR que sobrou)."""
         idxs = [c["index"] for c in self.available]
-        if eye == EXTRA:
-            eyes_idx = {self.cams[e].index for e in EYES}
-            idxs = [None] + [i for i in idxs if i not in eyes_idx]
+        if role == EXTRA:
+            idxs = [None] + idxs
         if not idxs:
             return
-        cur = self.cams[eye].index
+        cur = self.cams[role].index
         pos = idxs.index(cur) if cur in idxs else -1
         new = idxs[(pos + step) % len(idxs)]
-        if eye != EXTRA:
-            other = "OE" if eye == "OD" else "OD"
-            if new == self.cams[other].index:
-                self.swap()
-                return
         if new == cur:
             return
-        mode = EXTRA_MODE if eye == EXTRA else self.mode_key
-        steal = eye != EXTRA and new is not None and new == self.cams[EXTRA].index
+        holder = next((r for r in ROLES if r != role and new is not None and self.cams[r].index == new), None)
+        if holder is not None and role in EYES and holder in EYES:
+            self.swap()
+            return
+        give = cur                                  # o que o outro papel recebe na troca
+        if holder is not None and give is None and holder in EYES:
+            used = {self.cams[r].index for r in ROLES}
+            give = next((i for i in idxs if i is not None and i not in used), None)
 
         def job():
-            if steal:
-                self.cams[EXTRA].open(None, EXTRA_MODE)
-                self._assign(EXTRA, None)
-            self._assign(eye, new)
-            self.cams[eye].open(new, mode)
+            if holder is not None:
+                self.cams[holder].close()           # nunca abrir o mesmo dispositivo duas vezes
+                self.cams[role].close()
+                self._assign(holder, give)
+                self._assign(role, new)
+                self.cams[role].open(new, self._mode_for(role))
+                self.cams[holder].open(give, self._mode_for(holder))
+            else:
+                self._assign(role, new)
+                self.cams[role].open(new, self._mode_for(role))
             self.save_cb()
         self._submit(job)
 
@@ -1296,6 +1324,25 @@ def add_caption_band(frame: np.ndarray, text: str, s: float) -> np.ndarray:
     return np.vstack([frame, band])
 
 
+def note_band(text: str, width: int, s: float) -> np.ndarray:
+    """Faixa ABAIXO da imagem com a anotação do examinador (ex. "Dix-Hallpike
+    para direita"). Desenhada com PIL por causa dos acentos. Altura par
+    (o H.264 exige dimensões pares)."""
+    bh = max(30, int(round(40 * s)))
+    bh += bh % 2
+    im = Image.new("RGB", (width, bh), (0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 0, width, 1), fill=(76, 141, 255))
+    if text:
+        size = max(12, int(bh * 0.55))
+        font = load_font(size, True)
+        while size > 9 and d.textlength(text, font=font) > width - 16:
+            size -= 1
+            font = load_font(size, True)
+        d.text((8, bh / 2 + 1), text, font=font, fill=(255, 255, 255), anchor="lm")
+    return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
+
+
 def _mp4_codecs() -> list:
     """(nome, backend, fourcc) em ordem de preferência. H.264 toca em
     qualquer lugar (Windows, celular, WhatsApp, navegador); no Windows vem do
@@ -1414,7 +1461,8 @@ def _open_avi(path: Path):
     return cap
 
 
-def build_side_by_side(streams: list, outputs: list, fps: float, t0: float, progress=None) -> int:
+def build_side_by_side(streams: list, outputs: list, fps: float, t0: float, progress=None,
+                       notes: list | None = None) -> int:
     """Vídeo com os streams lado a lado (ex. OD | OE | extra). O 1º stream
     é a referência de tempo: cada quadro dele é pareado com o quadro mais
     próximo no tempo de cada um dos outros (as câmeras não são
@@ -1424,7 +1472,14 @@ def build_side_by_side(streams: list, outputs: list, fps: float, t0: float, prog
     streams: [{"label", "path", "ts": [t por quadro], "pupil": None | [leitura por quadro]}]
     outputs: [(caminho, legenda | None)] -- os mesmos quadros vão para todas
     as saídas; a legenda, se houver, vai numa faixa abaixo da imagem (usado na
-    versão em câmera lenta)."""
+    versão em câmera lenta).
+    notes: [(t, texto)] -- anotação do examinador vigente em cada instante,
+    numa faixa logo abaixo da imagem (todos os quadros ganham a faixa, vazia
+    quando não há texto, para o tamanho do vídeo não mudar)."""
+    notes = sorted(notes or [], key=lambda n: n[0])
+    note_ts = [n[0] for n in notes]
+    with_notes = any(n[1] for n in notes)
+    bands: dict = {}
     caps = [_open_avi(st["path"]) for st in streams]
     cur, idx = [None] * len(streams), [0] * len(streams)
     for k in range(1, len(streams)):
@@ -1467,6 +1522,13 @@ def build_side_by_side(streams: list, outputs: list, fps: float, t0: float, prog
                         (255, 255, 255), max(1, int(2 * s)), cv2.LINE_AA)
         cv2.putText(frame, f"{t - t0:8.3f} s", (frame.shape[1] - int(125 * s), H - 8),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5 * s, (220, 220, 220), 1, cv2.LINE_AA)
+        if with_notes:
+            k = bisect.bisect_right(note_ts, t) - 1
+            text = notes[k][1] if k >= 0 else ""
+            band = bands.get(text)
+            if band is None or band.shape[1] != frame.shape[1]:
+                band = bands[text] = note_band(text, frame.shape[1], s)
+            frame = np.vstack([frame, band])
         outs = [(frame if cap_ is None else add_caption_band(frame, cap_, s)) for _, cap_ in outputs]
         if writers is None:
             writers = [new_writer(p, fps, (o.shape[1], o.shape[0])) for (p, _), o in zip(outputs, outs)]
@@ -1511,8 +1573,9 @@ class Recorder:
     é convertido ao salvar."""
 
     def __init__(self, rig: CameraRig, out_root: Path, patient: str, target_fps: float, mode_key: str,
-                 pupil: bool = False, video_format: str = "mp4"):
+                 pupil: bool = False, video_format: str = "mp4", note: str = ""):
         self.rig = rig
+        self.notes: list = [(0.0, note.strip())]   # (t relativo a t0, texto); o 1º vale desde o início
         self.out_root = Path(out_root).expanduser()
         self.patient = patient
         self.target = float(target_fps)
@@ -1543,6 +1606,7 @@ class Recorder:
         self.next_due = {e: None for e in self.roles}
         self.segment = 1
         self.t0 = time.monotonic()
+        self.notes[0] = (self.t0, self.notes[0][1])
         self.seg_start = self.t0
         self.active = 0.0
         self._hooks = []
@@ -1565,6 +1629,17 @@ class Recorder:
                 nd = fr.t + P
             self.next_due[eye] = nd
             self.writers[eye].put(fr, self.segment)
+
+    def set_note(self, text: str):
+        """Troca a anotação a partir de agora (vale para os quadros seguintes)."""
+        text = (text or "").strip()
+        if self.state not in ("rec", "paused") or text == self.notes[-1][1]:
+            return
+        now = time.monotonic()
+        if now - self.notes[-1][0] < 0.25 and len(self.notes) > 1:   # digitando: junta as teclas
+            self.notes[-1] = (self.notes[-1][0], text)
+        else:
+            self.notes.append((now, text))
 
     def pause(self):
         if self.state == "rec":
@@ -1682,6 +1757,13 @@ class Recorder:
                         td = "" if math.isnan(tdrv) else f"{tdrv:.6f}"
                         f.write(f"{e},{k},{ncam},{t - self.t0:.6f},{td},{seg}\n")
 
+            notes = [(t, txt) for t, txt in self.notes]
+            if any(txt for _, txt in notes):
+                with open(self.tmp / "anotacoes.csv", "w", encoding="utf-8") as f:
+                    f.write("t_s,texto\n")
+                    for t, txt in notes:
+                        f.write(f"{t - self.t0:.3f},\"{txt.replace(chr(34), chr(39))}\"\n")
+
             pupil = self._pupil_pass(0.12, 0.40) if self.pupil else {}
             p0 = self.progress = 0.40 if self.pupil else 0.12
 
@@ -1709,7 +1791,8 @@ class Recorder:
                 if slow:
                     outs.append((self.tmp / SLOW_FILES[name], slow_caption(sbs_fps)))
                 n = build_side_by_side(streams, outs, eff["OD"], self.t0,
-                                       progress=lambda p, a=a, b=b: setattr(self, "progress", a + (b - a) * p))
+                                       progress=lambda p, a=a, b=b: setattr(self, "progress", a + (b - a) * p),
+                                       notes=self.notes)
                 if n:
                     play_fps[name] = n / active
                     made.append(name)
@@ -1771,6 +1854,12 @@ class Recorder:
                                   "velocidade real (feito quando a gravação passa de "
                                   f"{SLOW_MIN_FPS:.0f} fps). O tempo no canto continua em segundos reais.",
                 } if slow and any(SLOW_FILES[k] in made for k in (PAIR_FILE, TRIPLE_FILE)) else None),
+                "anotacoes": ({
+                    "arquivo": "anotacoes.csv",
+                    "trechos": [{"t_s": round(t - self.t0, 3), "texto": txt} for t, txt in notes],
+                    "observacao": "Texto do examinador, numa faixa abaixo da imagem dos vídeos lado a lado, "
+                                  "a partir de t_s (mesmo relógio de quadros.csv).",
+                } if any(txt for _, txt in notes) else None),
                 "olhos": {e: info(e) for e in EYES},
                 "camera_extra": info(EXTRA) if EXTRA in self.writers else None,
                 "observacao": ("Vídeos na vista do examinador (OD à esquerda). Pausas não aparecem nos "
@@ -3271,13 +3360,45 @@ def save_led_exam(folder: Path, snap: dict, info: dict) -> dict:
 #  Interface
 # ════════════════════════════════════════════════════════════════════════
 
-C = {
-    "bg": "#0e1116", "panel": "#141920", "card": "#1a2029", "card2": "#232a35", "card3": "#2d3543",
-    "border": "#2a3140", "text": "#e9edf3", "muted": "#8b95a7", "faint": "#586274",
-    "accent": "#4c8dff", "accent_h": "#6ea3ff", "rec": "#ff4d5e", "rec_h": "#ff6d7b",
-    "ok": "#34d399", "ok_h": "#5fe0b0", "warn": "#f5b041",
-    "dis_bg": "#181d25", "dis_fg": "#475064", "video": "#06080b",
+# Esquemas de cores (Preferências). C é o esquema em uso: os widgets leem as
+# cores ao serem criados, por isso trocar o tema reconstrói a interface.
+THEMES = {
+    "escuro": {
+        "bg": "#0e1116", "panel": "#141920", "card": "#1a2029", "card2": "#232a35", "card3": "#2d3543",
+        "border": "#2a3140", "text": "#e9edf3", "muted": "#8b95a7", "faint": "#586274",
+        "accent": "#4c8dff", "accent_h": "#6ea3ff", "rec": "#ff4d5e", "rec_h": "#ff6d7b",
+        "ok": "#34d399", "ok_h": "#5fe0b0", "warn": "#f5b041",
+        "dis_bg": "#181d25", "dis_fg": "#475064", "video": "#06080b",
+    },
+    "claro": {
+        "bg": "#e9edf2", "panel": "#f7f8fa", "card": "#ffffff", "card2": "#e6eaf0", "card3": "#d8dee8",
+        "border": "#d3d9e3", "text": "#151a22", "muted": "#566072", "faint": "#8a93a3",
+        "accent": "#2f6fe0", "accent_h": "#4a84ec", "rec": "#e03445", "rec_h": "#ea5361",
+        "ok": "#22a873", "ok_h": "#2fbf86", "warn": "#c98410",
+        "dis_bg": "#eceff3", "dis_fg": "#a7afbc", "video": "#06080b",
+    },
+    "contraste": {
+        "bg": "#000000", "panel": "#0a0a0a", "card": "#121212", "card2": "#262626", "card3": "#3a3a3a",
+        "border": "#5a5a5a", "text": "#ffffff", "muted": "#d6d6d6", "faint": "#a8a8a8",
+        "accent": "#3d8bff", "accent_h": "#66a3ff", "rec": "#ff3344", "rec_h": "#ff5c6a",
+        "ok": "#22e08a", "ok_h": "#5cf0ab", "warn": "#ffc233",
+        "dis_bg": "#1a1a1a", "dis_fg": "#6a6a6a", "video": "#000000",
+    },
 }
+THEME_NAMES = {"escuro": "Escuro", "claro": "Claro", "contraste": "Alto contraste"}
+C = dict(THEMES["escuro"])
+
+
+def apply_theme(name: str) -> None:
+    C.clear()
+    C.update(THEMES.get(name, THEMES["escuro"]))
+
+
+def mix(c1: str, c2: str, k: float) -> str:
+    """Cor entre c1 (k=0) e c2 (k=1)."""
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * k):02x}" for x, y in zip(a, b))
 
 
 def rounded_rect(cv, x1, y1, x2, y2, r, **kw):
@@ -3681,7 +3802,8 @@ if tk is not None:
                 ("4", "Recorte (✂) a região de cada olho para centralizá-lo. O recorte vale para a "
                       "motilidade, a pupila e a gravação."),
                 ("5", "Câmera extra (opcional, ex. rosto ou cena): escolha com ◀ ▶. Ela só é gravada "
-                      "na tela Gravação, junto com os olhos."),
+                      "na tela Gravação, junto com os olhos. ◀ ▶ passam por TODAS as câmeras: se a "
+                      "escolhida está em outro papel (ex. a webcam caiu num olho), os dois trocam."),
             ]
             for n, s in steps:
                 row = tk.Frame(info, bg=C["card"])
@@ -3886,12 +4008,10 @@ if tk is not None:
                 return
             self.roi_cancel()
             rig = self.app.rig
-            if eye == EXTRA:
-                eyes_idx = {rig.cams[e].index for e in EYES}
-                if not any(c["index"] not in eyes_idx for c in rig.available):
-                    self.app.toast.show("Nenhuma câmera livre para a extra (as outras estão nos olhos).", "warn")
-                    return
-            elif len(rig.available) < 2 and rig.cams[eye].index is not None:
+            if not rig.available:
+                self.app.toast.show("Nenhuma câmera encontrada.", "warn")
+                return
+            if eye != EXTRA and len(rig.available) < 2 and rig.cams[eye].index is not None:
                 self.app.toast.show("Só uma câmera encontrada.", "warn")
             rig.cycle(eye, step)
 
@@ -3907,11 +4027,7 @@ if tk is not None:
                 self.app.toast.show("Procurando câmeras…", "info", 2000)
 
         def choose_dir(self):
-            d = filedialog.askdirectory(initialdir=str(Path(self.app.cfg["saida"]).expanduser()),
-                                        title="Pasta onde os exames serão salvos")
-            if d:
-                self.app.cfg["saida"] = d
-                self.app.save_cfg()
+            self.app.choose_dir()
 
         def tick(self):
             rig = self.app.rig
@@ -4250,11 +4366,30 @@ if tk is not None:
             pv.pack(fill="both", expand=True, padx=20, pady=(16, 12))
             pv.rowconfigure(0, weight=1)
             self.previews = {e: Preview(pv, e, F, min_w=260, min_h=195) for e in ROLES}
+            # a anotação aparece aqui como vai sair no vídeo: faixa abaixo da imagem
+            self.note_banner = tk.Label(pv, text="", font=F["title"], fg="#ffffff", bg="#000000", anchor="w",
+                                        padx=12, pady=6, highlightthickness=2, highlightbackground="#4c8dff")
+            self._banner_shown = False
 
             card = tk.Frame(self, bg=C["card"])
             card.pack(fill="x", padx=20, pady=(0, 16))
+            r0 = tk.Frame(card, bg=C["card"])
+            r0.pack(fill="x", padx=16, pady=(14, 0))
+            tk.Label(r0, text="Anotação", font=F["small"], fg=C["muted"], bg=C["card"]).pack(side="left")
+            self.notes_btn = RoundButton(r0, "Textos  ▾", self._notes_menu, font=F["btn"])
+            self.notes_btn.pack(side="left", padx=(10, 8))
+            self.note_var = tk.StringVar(value="")
+            self.note_entry = tk.Entry(r0, textvariable=self.note_var, font=F["body"], bg=C["card2"], fg=C["text"],
+                                       insertbackground=C["text"], relief="flat", highlightthickness=1,
+                                       highlightbackground=C["border"], highlightcolor=C["accent"])
+            self.note_entry.pack(side="left", fill="x", expand=True, ipady=6, ipadx=6)
+            RoundButton(r0, "✕", lambda: self.note_var.set(""), kind="ghost", font=F["btn"], width=38).pack(
+                side="left", padx=(6, 0))
+            tk.Label(r0, text="sai numa faixa abaixo da imagem nos vídeos lado a lado; pode trocar durante a "
+                              "gravação", font=F["small"], fg=C["faint"], bg=C["card"]).pack(side="left", padx=(12, 0))
+            self.note_var.trace_add("write", lambda *_: self._on_note())
             r1 = tk.Frame(card, bg=C["card"])
-            r1.pack(fill="x", padx=16, pady=(14, 6))
+            r1.pack(fill="x", padx=16, pady=(10, 6))
             tk.Label(r1, text="Resolução", font=F["small"], fg=C["muted"], bg=C["card"]).pack(side="left")
             self.mode_seg = Segmented(r1, [(k, m["rotulo"]) for k, m in MODES.items()], self.on_mode, F["btn"])
             self.mode_seg.pack(side="left", padx=(10, 28))
@@ -4303,6 +4438,8 @@ if tk is not None:
             self.b_discard = mk(bf, "Descartar", self.discard, "neutral", "Del")
             self.b_save.pack(side="left", padx=4)
             self.b_discard.pack(side="left", padx=4)
+            RoundButton(bf, "Pasta dos exames  ↗", self.app.open_output, kind="ghost", font=F["btn"],
+                        height=44).pack(side="left", padx=(4, 0))
             self._slot_btn = None
 
             self.saved_row = tk.Frame(card, bg=C["card"])
@@ -4334,6 +4471,35 @@ if tk is not None:
                                       padx=(0 if k == 0 else 8, 0 if k == len(roles) - 1 else 8))
             if not shown:
                 self.previews[EXTRA].grid_remove()
+
+        # -- anotação --------------------------------------------------------
+        def _notes_menu(self):
+            m = tk.Menu(self, tearoff=0, bg=C["card2"], fg=C["text"], activebackground=C["accent"],
+                        activeforeground="#ffffff", font=self.app.fonts["body"], bd=0)
+            for t in self.app.cfg.get("anotacoes", []):
+                m.add_command(label=t, command=lambda t=t: self._pick_note(t))
+            if self.app.cfg.get("anotacoes"):
+                m.add_separator()
+            m.add_command(label="Editar lista…", command=lambda: self.app.open_prefs("anotacoes"))
+            b = self.notes_btn
+            m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + 2)
+
+        def _pick_note(self, text):
+            self.note_var.set(text)
+            self.note_entry.focus_set()
+            self.note_entry.icursor("end")
+
+        def _on_note(self):
+            text = self.note_var.get().strip()
+            if self.rec is not None:
+                self.rec.set_note(text)
+            self.note_banner.configure(text=text)
+            if bool(text) != self._banner_shown:
+                self._banner_shown = bool(text)
+                if text:
+                    self.note_banner.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+                else:
+                    self.note_banner.grid_remove()
 
         # -- pupila ----------------------------------------------------------
         def toggle_pupil(self):
@@ -4414,7 +4580,8 @@ if tk is not None:
                 self.app.toast.show("Câmera extra sem imagem — gravando só os olhos.", "warn", 5000)
             self.rec = Recorder(rig, Path(self.app.cfg["saida"]), self.app.patient_raw(),
                                 self.slider.value, rig.mode_key, pupil=bool(self.app.cfg["gravacao"].get("pupila")),
-                                video_format=self.app.cfg["gravacao"].get("formato", "mp4"))
+                                video_format=self.app.cfg["gravacao"].get("formato", "mp4"),
+                                note=self.note_var.get())
             try:
                 self.rec.start()
             except Exception as ex:
@@ -4594,8 +4761,6 @@ if tk is not None:
 
         EYE_COLORS = {"OD": "#4c8dff", "OE": "#f59e4b"}
         TW, TH = 132, 88               # miniaturas dos extremos
-        LIGHT_COLORS = {"OD": "#2b4a80", "OE": "#7a5530"}
-        LED_BAND = {"OD": "#1c2a44", "OE": "#38291c", "ambos": "#2c2440", "escuro": "#1a2029"}
         GUIDE = {
             "luz": "Paciente olhando para longe, à frente. Inicie a avaliação e varie a luz (apague a sala, acenda "
                    "a lanterna em cada olho). O programa guarda o MAIOR e o MENOR diâmetro de cada olho, com a "
@@ -4612,6 +4777,10 @@ if tk is not None:
         def __init__(self, parent, app):
             super().__init__(parent, app)
             F = app.fonts
+            # cores do gráfico derivadas do tema (no escuro dão as originais)
+            self.LIGHT_COLORS = {e: mix(c, C["card"], 0.5) for e, c in self.EYE_COLORS.items()}
+            self.LED_BAND = {"OD": mix("#4c8dff", C["card"], 0.88), "OE": mix("#f59e4b", C["card"], 0.86),
+                             "ambos": mix("#9b6cff", C["card"], 0.86), "escuro": C["card"]}
             self.exam: PupilExam | None = None
             self.mode = "luz"
             self.monitors: dict = {}
@@ -4672,6 +4841,8 @@ if tk is not None:
             self.b_reset = RoundButton(bf, "Zerar", self.reset, kind="ghost", font=F["btn"], height=44)
             self.b_start.pack(side="left", padx=4)
             self.b_reset.pack(side="left", padx=4)
+            RoundButton(bf, "Pasta dos exames  ↗", self.app.open_output, kind="ghost", font=F["btn"],
+                        height=44).pack(side="right", padx=(4, 0))
             self._slot_btn = self.b_start
 
             row = tk.Frame(self, bg=C["bg"])
@@ -5252,6 +5423,190 @@ if tk is not None:
         fams = set(tkfont.families(root))
         return next((f for f in names if f in fams), "TkDefaultFont")
 
+    class PrefsDialog(tk.Toplevel):
+        """Preferências: textos de anotação, pasta dos exames, cores; e a
+        versão do programa com o logo."""
+
+        def __init__(self, app, focus=None):
+            super().__init__(app.root, bg=C["bg"])
+            self.app = app
+            F = app.fonts
+            self.title("Preferências · OculoDiag")
+            self.transient(app.root)
+            self.resizable(False, False)
+            self.protocol("WM_DELETE_WINDOW", self.close)
+            self.bind("<Escape>", lambda e: self.close())
+
+            head = tk.Frame(self, bg=C["panel"])
+            head.pack(fill="x")
+            self.logo = None
+            try:
+                im = Image.open(asset("logo.png"))
+                im.thumbnail((92, 92), Image.LANCZOS)
+                self.logo = ImageTk.PhotoImage(im)
+                tk.Label(head, image=self.logo, bg=C["panel"]).pack(side="left", padx=(20, 14), pady=14)
+            except Exception as ex:
+                print(f"[logo] {ex}")
+            tt = tk.Frame(head, bg=C["panel"])
+            tt.pack(side="left", pady=14, padx=(0 if self.logo else 20, 20))
+            tk.Label(tt, text="OculoDiag", font=F["h1"], fg=C["text"], bg=C["panel"]).pack(anchor="w")
+            tk.Label(tt, text=f"versão {VERSION}", font=F["body"], fg=C["accent"], bg=C["panel"]).pack(anchor="w")
+            tk.Label(tt, text="Mori-Carra Industries · Grupo de Neuroengenharia HCFMUSP, de Rafael B Carra",
+                     font=F["small"], fg=C["muted"], bg=C["panel"]).pack(anchor="w", pady=(4, 0))
+
+            body = tk.Frame(self, bg=C["bg"])
+            body.pack(fill="both", expand=True, padx=20, pady=(8, 0))
+
+            def section(title, sub=""):
+                f = tk.Frame(body, bg=C["card"])
+                f.pack(fill="x", pady=(12, 0))
+                hd = tk.Frame(f, bg=C["card"])
+                hd.pack(fill="x", padx=16, pady=(12, 6))
+                tk.Label(hd, text=title, font=F["h2"], fg=C["text"], bg=C["card"]).pack(side="left")
+                if sub:
+                    tk.Label(hd, text=sub, font=F["small"], fg=C["muted"], bg=C["card"]).pack(side="left", padx=10)
+                inner = tk.Frame(f, bg=C["card"])
+                inner.pack(fill="x", padx=16, pady=(0, 14))
+                return inner
+
+            # textos de anotação
+            sec = section("Textos de anotação", "lista do botão “Textos ▾” na tela Gravação")
+            lf = tk.Frame(sec, bg=C["card"])
+            lf.pack(fill="x")
+            self.lb = tk.Listbox(lf, font=F["body"], height=7, bg=C["card2"], fg=C["text"], relief="flat",
+                                 highlightthickness=1, highlightbackground=C["border"], highlightcolor=C["accent"],
+                                 selectbackground=C["accent"], selectforeground="#ffffff", activestyle="none",
+                                 exportselection=False)
+            self.lb.pack(side="left", fill="both", expand=True)
+            self.lb.bind("<Double-Button-1>", lambda e: self._edit_sel())
+            side = tk.Frame(lf, bg=C["card"])
+            side.pack(side="left", fill="y", padx=(10, 0))
+            for t, cmd in (("↑", lambda: self._move(-1)), ("↓", lambda: self._move(1))):
+                RoundButton(side, t, cmd, font=F["btn"], width=44).pack(pady=(0, 6))
+            RoundButton(side, "Remover", self._remove, kind="ghost", font=F["btn"]).pack(pady=(0, 6))
+            add = tk.Frame(sec, bg=C["card"])
+            add.pack(fill="x", pady=(10, 0))
+            self.new_var = tk.StringVar()
+            self.new_entry = tk.Entry(add, textvariable=self.new_var, font=F["body"], bg=C["card2"], fg=C["text"],
+                                      insertbackground=C["text"], relief="flat", highlightthickness=1,
+                                      highlightbackground=C["border"], highlightcolor=C["accent"])
+            self.new_entry.pack(side="left", fill="x", expand=True, ipady=6, ipadx=6)
+            self.new_entry.bind("<Return>", lambda e: self._add())
+            self.new_entry.bind("<KP_Enter>", lambda e: self._add())
+            RoundButton(add, "+  Adicionar", self._add, kind="primary", font=F["btn"]).pack(side="left", padx=(8, 0))
+            RoundButton(add, "Restaurar padrão", self._defaults, kind="ghost", font=F["btn"]).pack(side="left",
+                                                                                                    padx=(8, 0))
+            self._refresh()
+
+            # pasta
+            sec = section("Pasta dos exames")
+            self.dir_lbl = tk.Label(sec, text="", font=F["mono"], fg=C["text"], bg=C["card"], anchor="w")
+            self.dir_lbl.pack(side="left", fill="x", expand=True)
+            RoundButton(sec, "Abrir  ↗", app.open_output, kind="ghost", font=F["btn"]).pack(side="right")
+            RoundButton(sec, "Alterar…", self._choose_dir, font=F["btn"]).pack(side="right", padx=8)
+            self._show_dir()
+
+            # cores
+            sec = section("Cores")
+            self.theme_seg = Segmented(sec, list(THEME_NAMES.items()), self._theme, F["btn"])
+            self.theme_seg.pack(side="left")
+            self.theme_seg.set(app.cfg.get("tema", "escuro"))
+
+            foot = tk.Frame(self, bg=C["bg"])
+            foot.pack(fill="x", padx=20, pady=16)
+            RoundButton(foot, "Fechar", self.close, kind="primary", font=F["btn"], hint="Esc",
+                        hint_font=F["hint"]).pack(side="right")
+
+            self.update_idletasks()
+            r = app.root
+            x = r.winfo_rootx() + (r.winfo_width() - self.winfo_width()) // 2
+            y = r.winfo_rooty() + max(0, (r.winfo_height() - self.winfo_height()) // 3)
+            self.geometry(f"+{max(0, x)}+{max(0, y)}")
+            if focus == "anotacoes":
+                self.new_entry.focus_set()
+            else:
+                self.focus_set()
+
+        # -- lista ----------------------------------------------------------
+        @property
+        def notes(self) -> list:
+            return self.app.cfg.setdefault("anotacoes", [])
+
+        def _refresh(self, sel=None):
+            self.lb.delete(0, "end")
+            for t in self.notes:
+                self.lb.insert("end", t)
+            if sel is not None and 0 <= sel < len(self.notes):
+                self.lb.selection_set(sel)
+                self.lb.see(sel)
+
+        def _sel(self):
+            s = self.lb.curselection()
+            return s[0] if s else None
+
+        def _add(self):
+            t = self.new_var.get().strip()
+            if not t:
+                return
+            if t in self.notes:
+                self._refresh(self.notes.index(t))
+            else:
+                self.notes.append(t)
+                self.app.save_cfg()
+                self._refresh(len(self.notes) - 1)
+            self.new_var.set("")
+
+        def _remove(self):
+            i = self._sel()
+            if i is None:
+                return
+            self.notes.pop(i)
+            self.app.save_cfg()
+            self._refresh(min(i, len(self.notes) - 1))
+
+        def _move(self, d):
+            i = self._sel()
+            if i is None or not 0 <= i + d < len(self.notes):
+                return
+            n = self.notes
+            n[i], n[i + d] = n[i + d], n[i]
+            self.app.save_cfg()
+            self._refresh(i + d)
+
+        def _edit_sel(self):
+            """Duplo clique: tira o texto da lista e põe na caixa para editar."""
+            i = self._sel()
+            if i is None:
+                return
+            self.new_var.set(self.notes.pop(i))
+            self.app.save_cfg()
+            self._refresh()
+            self.new_entry.focus_set()
+            self.new_entry.icursor("end")
+
+        def _defaults(self):
+            for t in DEFAULT_NOTES:
+                if t not in self.notes:
+                    self.notes.append(t)
+            self.app.save_cfg()
+            self._refresh()
+
+        # -- pasta e cores ----------------------------------------------------
+        def _show_dir(self):
+            self.dir_lbl.configure(text=str(Path(self.app.cfg["saida"]).expanduser()))
+
+        def _choose_dir(self):
+            self.app.choose_dir(parent=self)
+            self._show_dir()
+
+        def _theme(self, k):
+            self.theme_seg.set(k)
+            self.app.set_theme(k)
+
+        def close(self):
+            self.app.prefs = None
+            self.destroy()
+
     class App:
         def __init__(self, root, args):
             self.root, self.args = root, args
@@ -5275,11 +5630,32 @@ if tk is not None:
                 "big": tkfont.Font(family=mono, size=22, weight="bold"),
             }
             root.title("OculoDiag")
-            root.configure(bg=C["bg"])
             root.geometry(args.geometria or "1360x860")
             root.minsize(1200, 720)
+            try:                         # ícone da janela e da barra de tarefas
+                self._icon = ImageTk.PhotoImage(Image.open(asset("icon.png")).resize((64, 64), Image.LANCZOS))
+                root.iconphoto(True, self._icon)
+            except Exception as ex:
+                print(f"[ícone] {ex}")
+            self.prefs: PrefsDialog | None = None
 
             self.rig = CameraRig(self.cfg, save_cb=self.save_cfg, sim=args.simular, backend=args.cam_backend)
+            self._build_ui()
+            root.bind_all("<KeyPress>", self._on_key)
+            root.bind_all("<Button-1>", self._on_click, add="+")
+            root.protocol("WM_DELETE_WINDOW", self.quit)
+
+            self.current = None
+            self.rig.start(MOTILITY_MODE)
+            self.show("cam")
+            self._n_tick = 0
+            self._tick()
+
+        def _build_ui(self):
+            """Monta a janela no tema atual (de novo a cada troca de tema)."""
+            root, args = self.root, self.args
+            apply_theme(self.cfg.get("tema", "escuro"))
+            root.configure(bg=C["bg"])
 
             # barra superior
             top = tk.Frame(root, bg=C["panel"])
@@ -5295,8 +5671,10 @@ if tk is not None:
             self.tabs = Segmented(top, [("cam", "1  Câmeras"), ("mot", "2  Motilidade"), ("rec", "3  Gravação"),
                                         ("pup", "4  Pupila")], self.show, self.fonts["btn"], height=36)
             self.tabs.pack(side="left", padx=30)
+            RoundButton(top, "⚙", self.open_prefs, kind="ghost", font=self.fonts["title"], width=42,
+                        height=36).pack(side="right", padx=(0, 16))
             pt = tk.Frame(top, bg=C["panel"])
-            pt.pack(side="right", padx=20)
+            pt.pack(side="right", padx=(20, 10))
             tk.Label(pt, text="Paciente", font=self.fonts["small"], fg=C["muted"], bg=C["panel"]).pack(side="left")
             self.patient = tk.Entry(pt, font=self.fonts["body"], bg=C["card2"], fg=C["text"], width=20,
                                     insertbackground=C["text"], relief="flat", highlightthickness=1,
@@ -5321,17 +5699,71 @@ if tk is not None:
                             "rec": RecordingScreen(content, self), "pup": PupilScreen(content, self)}
             for s in self.screens.values():
                 s.grid(row=0, column=0, sticky="nsew")
-
             self.toast = Toast(root, self.fonts["body"])
-            root.bind_all("<KeyPress>", self._on_key)
-            root.bind_all("<Button-1>", self._on_click, add="+")
-            root.protocol("WM_DELETE_WINDOW", self.quit)
 
+        def _busy_reason(self) -> str | None:
+            """Algo em andamento que se perderia ao reconstruir a interface."""
+            rec = self.screens["rec"].rec
+            if rec and rec.state in ("rec", "paused", "saving", "stopping"):
+                return "há uma gravação em andamento"
+            pup = self.screens["pup"]
+            if pup.saving or (pup.exam is not None and pup.exam.t_end is None):
+                return "há uma avaliação da pupila em andamento"
+            mot = self.screens["mot"]
+            if mot.saving or (mot.caps and mot.folder is None):
+                return "há um exame de motilidade em andamento"
+            return None
+
+        def set_theme(self, name: str):
+            if name == self.cfg.get("tema"):
+                return
+            self.cfg["tema"] = name
+            self.save_cfg()
+            why = self._busy_reason()
+            if why:
+                self.toast.show(f"Cores salvas — valem ao reabrir o programa ({why}).", "warn", 6000)
+                return
+            patient, cur = self.patient.get(), self.current
+            note = self.screens["rec"].note_var.get()
+            for s in self.screens.values():
+                s.on_hide()
+            if self.prefs is not None:
+                self.prefs.destroy()
+                self.prefs = None
+            for w in self.root.winfo_children():
+                w.destroy()
+            self._build_ui()
+            self.patient.insert(0, patient)
+            self.screens["rec"].note_var.set(note)
             self.current = None
-            self.rig.start(MOTILITY_MODE)
-            self.show("cam")
-            self._n_tick = 0
-            self._tick()
+            self.show(cur or "cam")
+            self.open_prefs()
+
+        def open_prefs(self, focus=None):
+            if self.prefs is not None and self.prefs.winfo_exists():
+                self.prefs.lift()
+                self.prefs.focus_set()
+                if focus == "anotacoes":
+                    self.prefs.new_entry.focus_set()
+                return
+            self.prefs = PrefsDialog(self, focus)
+
+        def choose_dir(self, parent=None):
+            d = filedialog.askdirectory(parent=parent or self.root,
+                                        initialdir=str(Path(self.cfg["saida"]).expanduser()),
+                                        title="Pasta onde os exames serão salvos")
+            if d:
+                self.cfg["saida"] = d
+                self.save_cfg()
+
+        def open_output(self):
+            d = Path(self.cfg["saida"]).expanduser()
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as ex:
+                self.toast.show(f"Não foi possível criar {d}: {ex}", "erro", 6000)
+                return
+            open_folder(d)
 
         def save_cfg(self):
             save_config(self.cfg_path, self.cfg)
@@ -5355,13 +5787,22 @@ if tk is not None:
             self.screens[key].on_show()
 
         def _on_click(self, e):
-            if not isinstance(e.widget, tk.Entry):
+            if not isinstance(e.widget, (tk.Entry, tk.Listbox)) and self._in_main(e.widget):
                 try:
                     self.root.focus_set()
                 except Exception:
                     pass
 
+        def _in_main(self, w) -> bool:
+            """O evento é da janela principal (e não das Preferências)?"""
+            try:
+                return w.winfo_toplevel() is self.root
+            except Exception:
+                return False
+
         def _on_key(self, e):
+            if not self._in_main(e.widget):
+                return None
             if isinstance(self.root.focus_get(), tk.Entry):
                 if e.keysym in ("Return", "KP_Enter", "Escape", "Tab"):
                     self.root.focus_set()

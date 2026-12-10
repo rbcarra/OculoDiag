@@ -9,6 +9,7 @@ ICON = Path(SPECPATH) / "oculodiag.ico"
 a = Analysis(
     [str(ROOT / "oculo_diag.py")],
     pathex=[str(ROOT)],
+    datas=[(str(ROOT / "assets"), "assets")],   # logo e ícone da janela
     hiddenimports=["PIL.ImageTk", "PIL._tkinter_finder"],
     excludes=["matplotlib", "scipy", "pandas", "IPython", "pytest"],
 )

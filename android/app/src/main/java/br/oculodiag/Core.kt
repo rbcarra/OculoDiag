@@ -18,7 +18,10 @@ import kotlin.math.roundToLong
  * Toda imagem é mostrada e salva na VISTA DO EXAMINADOR: OD à esquerda.
  */
 
-const val VERSION = "1.5-android"
+const val VERSION = "1.6-android"
+
+/** Textos prontos para a anotação da gravação (editáveis em Preferências). */
+val DEFAULT_NOTES = listOf("Dix-Hallpike para direita", "Dix-Hallpike para esquerda", "Oculocefálico")
 
 val EYES = listOf("OD", "OE")
 const val EXTRA = "EXT"               // câmera extra opcional (rosto, cena...), só gravada
@@ -158,6 +161,8 @@ class Config(sim: Boolean = false) {
     var gravFps = 123
     var gravPupila = false
     var simular = sim
+    val anotacoes: MutableList<String> = DEFAULT_NOTES.toMutableList()
+    var tema = "escuro"
 
     fun toJson(): JSONObject {
         val cams = JSONObject()
@@ -176,6 +181,8 @@ class Config(sim: Boolean = false) {
                 put("modo", gravModo); put("fps", gravFps); put("pupila", gravPupila)
             })
             put("simular", simular)
+            put("anotacoes", JSONArray().apply { anotacoes.forEach { put(it) } })
+            put("tema", tema)
         }
     }
 
@@ -199,6 +206,11 @@ class Config(sim: Boolean = false) {
                     cfg.gravFps = g.optInt("fps", cfg.gravFps)
                     cfg.gravPupila = g.optBoolean("pupila", false)
                 }
+                data.optJSONArray("anotacoes")?.let { a ->
+                    cfg.anotacoes.clear()
+                    for (i in 0 until a.length()) a.optString(i).trim().takeIf { it.isNotEmpty() }?.let { cfg.anotacoes += it }
+                }
+                data.optString("tema", "").takeIf { it in listOf("escuro", "claro", "contraste") }?.let { cfg.tema = it }
             } catch (_: java.io.FileNotFoundException) {
             } catch (ex: Exception) {   // arquivo corrompido: começa do padrão
                 android.util.Log.w("OculoDiag", "[config] ignorando ${file.name}: $ex")
